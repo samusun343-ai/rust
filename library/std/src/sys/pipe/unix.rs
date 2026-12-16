@@ -22,6 +22,7 @@ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
             target_os = "netbsd",
             target_os = "openbsd",
             target_os = "cygwin",
+            target_os = "wince",
             target_os = "redox"
         ) => unsafe {
             cvt(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC))?;

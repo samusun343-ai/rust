@@ -75,6 +75,7 @@ impl Socket {
                 target_os = "netbsd",
                 target_os = "openbsd",
                 target_os = "cygwin",
+                target_os = "wince",
                 target_os = "nto",
                 target_os = "qnx",
                 target_os = "solaris",
@@ -128,6 +129,7 @@ impl Socket {
                     target_os = "netbsd",
                     target_os = "openbsd",
                     target_os = "cygwin",
+                target_os = "wince",
                     target_os = "nto",
                     target_os = "qnx",
                 ) => {
@@ -263,6 +265,7 @@ impl Socket {
                 target_os = "netbsd",
                 target_os = "openbsd",
                 target_os = "cygwin",
+                target_os = "wince",
             ) => unsafe {
                 let fd =
                     cvt_r(|| libc::accept4(self.as_raw_fd(), storage, len, libc::SOCK_CLOEXEC))?;
