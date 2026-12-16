@@ -425,7 +425,9 @@ jobs:
           STAGE1="build/$HOST/stage1"
           TOOLCHAIN="$PWD/llvm-toolchain/toolchain"
           test -d "$TOOLCHAIN/armv5te-unknown-wince"
-          "$STAGE1/bin/rustc" --target "$WINCE_TARGET" \
+          # Target panic strategy is unwind (full std); a no_std
+          # binary has no unwinding runtime, so abort explicitly.
+          "$STAGE1/bin/rustc" --target "$WINCE_TARGET" -C panic=abort \
             -C linker="$TOOLCHAIN/bin/clang" \
             -C link-arg="-fuse-ld=lld" \
             -C link-arg="--sysroot=$TOOLCHAIN/armv5te-unknown-wince" \
