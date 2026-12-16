@@ -18,3 +18,6 @@ pub mod arm_linux;
     not(target_feature = "v6t2"),
 ))]
 pub mod thumbv6k;
+
+#[cfg(target_os = "wince")]
+pub mod wince;
