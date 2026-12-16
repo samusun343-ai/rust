@@ -58,8 +58,8 @@ impl Target {
         );
         check_eq!(
             self.is_like_windows,
-            matches!(self.os, Os::Windows | Os::Uefi | Os::Cygwin),
-            "`is_like_windows` must be set if and only if `os` is `windows`, `uefi` or `cygwin`"
+            matches!(self.os, Os::Windows | Os::Uefi | Os::Cygwin | Os::Wince),
+            "`is_like_windows` must be set if and only if `os` is `windows`, `uefi`, `cygwin` or `wince`"
         );
         check_eq!(
             self.is_like_wasm,
