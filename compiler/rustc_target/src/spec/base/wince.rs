@@ -59,6 +59,10 @@ pub(crate) fn opts() -> TargetOptions {
         // std build warns "dropping unsupported crate type dylib"
         // and bootstrap denies warnings.
         only_cdylib: true,
+        // DLLs are self-contained (static crt/libc inside, design
+        // dll.md D1), so cdylib is allowed with crt-static; without
+        // this rustc drops the cdylib crate type.
+        crt_static_allows_dylibs: true,
         executables: true,
         dll_prefix: "".into(),
         dll_suffix: ".dll".into(),
