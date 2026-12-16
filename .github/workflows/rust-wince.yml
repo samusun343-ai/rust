@@ -340,7 +340,10 @@ jobs:
 
           [target.$HOST]
           llvm-config = "$TOOLCHAIN/bin/llvm-config"
-          llvm-has-rust-patches = false
+          # Our LLVM fork now carries the rust-lang/llvm-project patches
+          # (SGX + backports + build fixes, llvm-project wince-test
+          # f62ae7f2, version stays 23.1.7), so declare them.
+          llvm-has-rust-patches = true
 
           [target.$WINCE_TARGET]
           cc = "$TOOLCHAIN/bin/clang"
