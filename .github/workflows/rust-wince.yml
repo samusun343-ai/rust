@@ -30,7 +30,10 @@
 # steps so the two do not drift.
 #
 # Trigger is workflow_dispatch only; the coordinator starts this after
-# the LLVM CI run it depends on has finished.
+# the LLVM CI run it depends on has finished. NOTE: GitHub only
+# discovers workflow_dispatch workflows that also exist on the default
+# branch, so this file is mirrored on `main` (workflow file only) and
+# dispatched with ref=wince; keep the two copies identical.
 
 name: Rust WinCE
 on:
@@ -192,8 +195,9 @@ jobs:
           cd llvm-src
           TC="$GITHUB_WORKSPACE/../llvm-toolchain/toolchain"
           mkdir -p "$TC/bin" "$TC/lib" "$TC/include"
-          for b in clang clang++ lld ld.lld llvm-dlltool llvm-ar llvm-nm \
-                   llvm-readobj llvm-objdump llvm-lib llvm-config; do
+          for b in clang clang++ lld ld.lld llvm-dlltool llvm-ar llvm-ranlib \
+                   llvm-nm llvm-readobj llvm-objdump llvm-objcopy \
+                   llvm-strip llvm-lib llvm-config; do
             [ -e "build/bin/$b" ] && cp -L "build/bin/$b" "$TC/bin/" || true
           done
           cp -r build/lib/clang "$TC/lib/" 2>/dev/null || true
@@ -234,6 +238,13 @@ jobs:
           "$LLVM_CONFIG" --ldflags
           ls llvm-toolchain/toolchain/armv5te-unknown-wince || \
             echo "WARNING: no assembled sysroot in toolchain (exe link smoke will be skipped)"
+          # The LLVM artifact does not ship llvm-ranlib; llvm-ar is a
+          # multicall binary and acts as ranlib under that name
+          # (verified locally against the artifact llvm-ar).
+          if [ ! -e llvm-toolchain/toolchain/bin/llvm-ranlib ]; then
+            ln -s llvm-ar llvm-toolchain/toolchain/bin/llvm-ranlib
+          fi
+          llvm-toolchain/toolchain/bin/llvm-ranlib --version | head -2
 
       - name: Check WinCE target definition is on branch
         run: |
@@ -359,11 +370,10 @@ jobs:
       - name: Smoke test no_std exe link via bundled clang driver
         # Link goes through the bundled clang driver (LLD + WinCE sysroot
         # defaults, incl. the coredll import lib assembled into the
-        # sysroot). Kept non-fatal for now: whether the sysroot in the
-        # artifact layout is complete enough for a bare rustc link is
-        # unverified; the log shows exactly where it stops. Make fatal
-        # once it passes.
-        continue-on-error: true
+        # sysroot). Fatal step: the equivalent C link through the same
+        # artifact clang+sysroot was verified locally (Machine THUMB,
+        # Subsystem WINDOWS_CE_GUI); -fuse-ld=lld is explicit because
+        # the driver otherwise picks the system GNU ld.
         run: |
           set -eux
           STAGE1="build/$HOST/stage1"
@@ -371,10 +381,12 @@ jobs:
           test -d "$TOOLCHAIN/armv5te-unknown-wince"
           "$STAGE1/bin/rustc" --target "$WINCE_TARGET" \
             -C linker="$TOOLCHAIN/bin/clang" \
+            -C link-arg="-fuse-ld=lld" \
             -C link-arg="--sysroot=$TOOLCHAIN/armv5te-unknown-wince" \
             /tmp/hello_core.rs -o /tmp/hello_core.exe
           ls -lh /tmp/hello_core.exe
           "$TOOLCHAIN/bin/llvm-readobj" --file-headers /tmp/hello_core.exe
+          "$TOOLCHAIN/bin/llvm-readobj" --coff-imports /tmp/hello_core.exe | head -n 60
 
       # Full std is the goal: this step is a required part of the build,
       # not an optional extra. It passes once the std PAL + libc crate
@@ -411,7 +423,7 @@ jobs:
           cat > /tmp/hello-cargo/.cargo/config.toml <<EOF
           [target.$WINCE_TARGET]
           linker = "$TOOLCHAIN/bin/clang"
-          rustflags = ["-C", "link-arg=--sysroot=$TOOLCHAIN/armv5te-unknown-wince"]
+          rustflags = ["-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=--sysroot=$TOOLCHAIN/armv5te-unknown-wince"]
           EOF
           cd /tmp/hello-cargo
           PATH="$STAGE1/bin:$TOOLCHAIN/bin:$PATH" \
@@ -438,10 +450,14 @@ jobs:
           set -eux
           STAGE1="build/$HOST/stage1"
           mkdir -p bundle
-          cp -r "$STAGE1" bundle/rust-stage1
-          cp -r llvm-toolchain/toolchain bundle/llvm-toolchain
+          # Move (not copy) to avoid doubling disk use; no later step
+          # needs these trees in place.
+          if [ -d "$STAGE1" ]; then mv "$STAGE1" bundle/rust-stage1; fi
+          if [ -d llvm-toolchain/toolchain ]; then
+            mv llvm-toolchain/toolchain bundle/llvm-toolchain
+          fi
           cp bootstrap.toml llvm-run.txt bundle/ || true
-          tar -czf rust-wince-toolchain.tar.gz bundle
+          tar -I 'gzip -1' -cf rust-wince-toolchain.tar.gz bundle
           ls -lh rust-wince-toolchain.tar.gz
           df -h .
 
