@@ -107,6 +107,8 @@ pub struct Command {
     create_pidfd: bool,
     pgroup: Option<pid_t>,
     setsid: bool,
+    #[cfg(target_os = "wince")]
+    creation_flags: u32,
 }
 
 // passed to do_exec() with configuration of what the child stdio should look
@@ -187,6 +189,8 @@ impl Command {
             create_pidfd: false,
             pgroup: None,
             setsid: false,
+            #[cfg(target_os = "wince")]
+            creation_flags: 0,
         }
     }
 
@@ -314,6 +318,14 @@ impl Command {
     #[allow(dead_code)]
     pub fn get_setsid(&self) -> bool {
         self.setsid
+    }
+    #[cfg(target_os = "wince")]
+    pub fn creation_flags(&mut self, flags: u32) {
+        self.creation_flags |= flags;
+    }
+    #[cfg(target_os = "wince")]
+    pub fn get_creation_flags(&self) -> u32 {
+        self.creation_flags
     }
 
     pub fn get_closures(&mut self) -> &mut Vec<Box<dyn FnMut() -> io::Result<()> + Send + Sync>> {

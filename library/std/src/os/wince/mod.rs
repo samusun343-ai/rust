@@ -22,8 +22,13 @@
 
 pub mod ffi;
 pub mod fs;
+pub mod io;
+pub mod net;
+pub mod process;
 #[stable(feature = "raw_ext", since = "1.1.0")]
 pub mod raw;
+#[stable(feature = "thread_extensions", since = "1.9.0")]
+pub mod thread;
 pub mod time;
 
 /// A prelude for conveniently writing Windows CE-specific code.
@@ -38,8 +43,15 @@ pub mod prelude {
     #[stable(feature = "rust1", since = "1.0.0")]
     pub use super::ffi::{EncodeWide, OsStrExt, OsStringExt};
     #[doc(no_inline)]
-    #[stable(feature = "metadata_ext", since = "1.1.0")]
-    pub use super::fs::MetadataExt;
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub use super::fs::{MetadataExt, OpenOptionsExt};
+    #[doc(no_inline)]
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub use super::io::{
+        AsHandle, AsRawHandle, AsRawSocket, AsSocket, BorrowedHandle, BorrowedSocket,
+        FromRawHandle, FromRawSocket, IntoRawHandle, IntoRawSocket, OwnedHandle, OwnedSocket,
+        RawHandle, RawSocket,
+    };
     #[doc(no_inline)]
     #[stable(feature = "rust1", since = "1.0.0")]
     pub use super::time::SystemTimeExt;

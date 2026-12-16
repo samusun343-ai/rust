@@ -431,6 +431,10 @@ pub struct OpenOptions {
     // system-specific
     custom_flags: i32,
     mode: mode_t,
+    #[cfg(target_os = "wince")]
+    share_mode: Option<u32>,
+    #[cfg(target_os = "wince")]
+    attributes: u32,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1127,6 +1131,10 @@ impl OpenOptions {
             // system-specific
             custom_flags: 0,
             mode: 0o666,
+            #[cfg(target_os = "wince")]
+            share_mode: None,
+            #[cfg(target_os = "wince")]
+            attributes: 0,
         }
     }
 
@@ -1151,6 +1159,14 @@ impl OpenOptions {
 
     pub fn custom_flags(&mut self, flags: i32) {
         self.custom_flags = flags;
+    }
+    #[cfg(target_os = "wince")]
+    pub fn share_mode(&mut self, share_mode: u32) {
+        self.share_mode = Some(share_mode);
+    }
+    #[cfg(target_os = "wince")]
+    pub fn attributes(&mut self, attributes: u32) {
+        self.attributes = attributes;
     }
     #[cfg(not(target_os = "wasi"))]
     pub fn mode(&mut self, mode: u32) {
@@ -1215,9 +1231,22 @@ impl OpenOptions {
 
 impl fmt::Debug for OpenOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let OpenOptions { read, write, append, truncate, create, create_new, custom_flags, mode } =
-            self;
-        f.debug_struct("OpenOptions")
+        let OpenOptions {
+            read,
+            write,
+            append,
+            truncate,
+            create,
+            create_new,
+            custom_flags,
+            mode,
+            #[cfg(target_os = "wince")]
+            share_mode,
+            #[cfg(target_os = "wince")]
+            attributes,
+        } = self;
+        let mut debug = f.debug_struct("OpenOptions");
+        debug
             .field("read", read)
             .field("write", write)
             .field("append", append)
@@ -1225,8 +1254,10 @@ impl fmt::Debug for OpenOptions {
             .field("create", create)
             .field("create_new", create_new)
             .field("custom_flags", custom_flags)
-            .field("mode", &Mode(*mode))
-            .finish()
+            .field("mode", &Mode(*mode));
+        #[cfg(target_os = "wince")]
+        debug.field("share_mode", share_mode).field("attributes", attributes);
+        debug.finish()
     }
 }
 
@@ -1244,6 +1275,38 @@ impl File {
         // some platforms (like macOS, where `open64` is actually `open`), `mode_t` is `u16`.
         // However, since this is a variadic function, C integer promotion rules mean that on
         // the ABI level, this still gets passed as `c_int` (aka `u32` on Unix platforms).
+        #[cfg(target_os = "wince")]
+        let fd = if opts.share_mode.is_some() || opts.attributes != 0 {
+            // Sysroot base contract: like `open`, but the native share
+            // mode and file attributes are honored instead of the
+            // POSIX layer defaults. `share_mode` is the native
+            // `FILE_SHARE_*` mask (only READ/WRITE exist on Windows CE;
+            // other bits are an error, never silently dropped), or -1
+            // for the default. `attributes` is the native
+            // `FILE_ATTRIBUTE_*` mask applied when the file is created.
+            // Returns an fd, or -1 with `errno` set.
+            unsafe extern "C" {
+                fn __wince_open(
+                    path: *const libc::c_char,
+                    flags: c_int,
+                    mode: c_int,
+                    share_mode: c_int,
+                    attributes: u32,
+                ) -> c_int;
+            }
+            cvt_r(|| unsafe {
+                __wince_open(
+                    path.as_ptr(),
+                    flags,
+                    opts.mode as c_int,
+                    opts.share_mode.map_or(-1, |m| m as c_int),
+                    opts.attributes,
+                )
+            })?
+        } else {
+            cvt_r(|| unsafe { open64(path.as_ptr(), flags, opts.mode as c_int) })?
+        };
+        #[cfg(not(target_os = "wince"))]
         let fd = cvt_r(|| unsafe { open64(path.as_ptr(), flags, opts.mode as c_int) })?;
         Ok(File(unsafe { FileDesc::from_raw_fd(fd) }))
     }

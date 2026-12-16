@@ -777,6 +777,26 @@ impl Command {
                 }
             }
 
+            #[cfg(target_os = "wince")]
+            if self.get_creation_flags() != 0 {
+                // Sysroot base contract: record native creation flags
+                // in the spawn attributes for the spawn implementation
+                // to pass to native process creation. Returns an errno
+                // value directly, like the other posix_spawnattr
+                // setters; unknown/unsupported flag bits are an error,
+                // never silently dropped.
+                unsafe extern "C" {
+                    fn __wince_posix_spawnattr_set_creation_flags(
+                        attr: *mut libc::posix_spawnattr_t,
+                        flags: u32,
+                    ) -> libc::c_int;
+                }
+                cvt_nz(__wince_posix_spawnattr_set_creation_flags(
+                    attrs.0.get(),
+                    self.get_creation_flags(),
+                ))?;
+            }
+
             cvt_nz(libc::posix_spawnattr_setflags(attrs.0.get(), flags as _))?;
 
             // Make sure we synchronize access to the global `environ` resource
