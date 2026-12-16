@@ -340,10 +340,7 @@ jobs:
 
           [target.$HOST]
           llvm-config = "$TOOLCHAIN/bin/llvm-config"
-          # Our LLVM fork now carries the rust-lang/llvm-project patches
-          # (SGX + backports + build fixes, llvm-project wince-test
-          # f62ae7f2, version stays 23.1.7), so declare them.
-          llvm-has-rust-patches = true
+          llvm-has-rust-patches = false
 
           [target.$WINCE_TARGET]
           cc = "$TOOLCHAIN/bin/clang"
@@ -411,6 +408,11 @@ jobs:
           fn panic(_: &PanicInfo) -> ! { loop {} }
           #[no_mangle]
           pub extern "C" fn main() -> i32 { 42 }
+          // Unwind tables (required on this target) reference the
+          // personality even with panic=abort; no_std provides a stub
+          // (std programs get the real one from panic_unwind).
+          #[no_mangle]
+          pub extern "C" fn rust_eh_personality() {}
           EOF
           "$STAGE1/bin/rustc" --target "$WINCE_TARGET" \
             --crate-type lib /tmp/hello_core.rs -o /tmp/hello_core.rlib
