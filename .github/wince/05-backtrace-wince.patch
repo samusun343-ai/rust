@@ -36,16 +36,21 @@ diff --git a/src/symbolize/gimli/libs_wince.rs b/src/symbolize/gimli/libs_wince.
 new file mode 100644
 --- /dev/null
 +++ b/src/symbolize/gimli/libs_wince.rs
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,121 @@
 +// WinCE has no module-enumeration API in the sysroot contract (no
 +// Toolhelp snapshot is exposed), so enumerate the one image we can
-+// always name: the main executable, via GetModuleHandleW(NULL) +
-+// GetModuleFileNameW (coredll ordinals 1177/537, supplied by the
-+// sysroot import library). Frames in DLLs stay unsymbolized until a
-+// dladdr-based per-frame fallback lands (base dladdr exists in the
-+// POSIX layer; see rust/full-std-remaining-report.md in the toolchain
-+// sandbox). Classification: main image (1) native conversion, DLL
-+// enumeration (4) alternative pending.
++// always name: the main executable. Its path comes from
++// GetModuleFileNameW(NULL) (coredll ordinal 537, supplied by the
++// sysroot import library). GetModuleHandleW(NULL) does NOT return
++// the load base on WinCE (measured 0x42 in QEMU), and the PE header
++// is not readable at the slot base, so the load base comes from
++// VirtualQuery on this function's own address (AllocationBase,
++// measured 0x10000) and SizeOfImage/image_base are parsed from the
++// file mapping instead of memory. Frames in DLLs stay unsymbolized
++// until a dladdr-based per-frame fallback lands (base dladdr exists
++// in the POSIX layer but returned 0 for main-module addresses in
++// QEMU measurement). Classification: main image (1) native
++// conversion, DLL enumeration (4) alternative pending.
 +use super::mystd::ffi::OsString;
 +use super::mystd::os::unix::ffi::OsStringExt;
 +use super::{Library, LibrarySegment, coff, mmap};
@@ -54,17 +59,33 @@ new file mode 100644
 +use alloc::vec;
 +use alloc::vec::Vec;
 +use core::ffi::c_void;
++use core::mem::MaybeUninit;
 +use core::ptr;
 +
++#[repr(C)]
++struct MemoryBasicInformation {
++    base_address: *mut c_void,
++    allocation_base: *mut c_void,
++    allocation_protect: u32,
++    region_size: u32,
++    state: u32,
++    protect: u32,
++    typ: u32,
++}
++
 +unsafe extern "C" {
-+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
 +    fn GetModuleFileNameW(module: *mut c_void, buf: *mut u16, size: u32) -> u32;
++    fn VirtualQuery(
++        addr: *const c_void,
++        buf: *mut MemoryBasicInformation,
++        len: u32,
++    ) -> u32;
 +}
 +
 +pub(super) fn native_libraries() -> Vec<Library> {
 +    let mut ret = Vec::new();
-+    // SAFETY: coredll calls with a valid buffer; PE header reads are
-+    // bounds-checked against the in-memory image header fields.
++    // SAFETY: coredll calls with valid buffers; PE fields are parsed
++    // from the file mapping with bounds checks.
 +    unsafe {
 +        if let Some(lib) = main_library() {
 +            ret.push(lib);
@@ -75,12 +96,23 @@ new file mode 100644
 +
 +unsafe fn main_library() -> Option<Library> {
 +    unsafe {
-+        let base = GetModuleHandleW(ptr::null()) as usize;
++        // Load base of the image containing this code (the exe, since
++        // std is statically linked into it).
++        let mut mbi = MaybeUninit::<MemoryBasicInformation>::zeroed();
++        let r = VirtualQuery(
++            native_libraries as *const c_void,
++            mbi.as_mut_ptr(),
++            core::mem::size_of::<MemoryBasicInformation>() as u32,
++        );
++        if r == 0 {
++            return None;
++        }
++        let base = mbi.assume_init_ref().allocation_base as usize;
 +        if base == 0 {
 +            return None;
 +        }
 +        let mut buf = [0u16; 520];
-+        let n = GetModuleFileNameW(base as *mut c_void, buf.as_mut_ptr(), buf.len() as u32);
++        let n = GetModuleFileNameW(ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32);
 +        if n == 0 || n as usize >= buf.len() {
 +            return None;
 +        }
@@ -88,9 +120,9 @@ new file mode 100644
 +        // takes UTF-8 bytes and accepts backslash separators.
 +        let path: String = String::from_utf16_lossy(&buf[..n as usize]).to_owned();
 +        let name = OsString::from_vec(path.into_bytes());
-+        let size_of_image = pe_size_of_image(base)?;
 +        let map = mmap(name.as_ref())?;
 +        let image_base = coff::get_image_base(&map)?;
++        let size_of_image = pe_size_of_image(&map)?;
 +        Some(Library {
 +            name,
 +            bias: base.wrapping_sub(image_base),
@@ -102,23 +134,27 @@ new file mode 100644
 +    }
 +}
 +
-+/// SizeOfImage from the PE optional header of the loaded image.
-+unsafe fn pe_size_of_image(base: usize) -> Option<usize> {
-+    unsafe {
-+        let read_u16 = |off: usize| -> u16 { ptr::read_unaligned((base + off) as *const u16) };
-+        let read_u32 = |off: usize| -> u32 { ptr::read_unaligned((base + off) as *const u32) };
-+        if read_u16(0) != 0x5A4D {
-+            return None; // MZ
-+        }
-+        let pe = read_u32(0x3C) as usize; // e_lfanew
-+        if pe > 0x1000 || read_u32(pe) != 0x0000_4550 {
-+            return None; // PE\0\0
-+        }
-+        let opt = pe + 24;
-+        if read_u16(opt) != 0x10B {
-+            return None; // PE32
-+        }
-+        let size = read_u32(opt + 56) as usize; // SizeOfImage
-+        if size == 0 { None } else { Some(size) }
++/// SizeOfImage from the PE optional header in the file mapping.
++fn pe_size_of_image(data: &[u8]) -> Option<usize> {
++    let read_u16 = |off: usize| -> Option<u16> {
++        data.get(off..off + 2)
++            .map(|b| u16::from_le_bytes([b[0], b[1]]))
++    };
++    let read_u32 = |off: usize| -> Option<u32> {
++        data.get(off..off + 4)
++            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++    };
++    if read_u16(0)? != 0x5A4D {
++        return None; // MZ
 +    }
++    let pe = read_u32(0x3C)? as usize; // e_lfanew
++    if pe > 0x1000 || read_u32(pe)? != 0x0000_4550 {
++        return None; // PE\0\0
++    }
++    let opt = pe + 24;
++    if read_u16(opt)? != 0x10B {
++        return None; // PE32
++    }
++    let size = read_u32(opt + 56)? as usize; // SizeOfImage
++    if size == 0 { None } else { Some(size) }
 +}
