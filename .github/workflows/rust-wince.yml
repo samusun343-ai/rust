@@ -351,6 +351,14 @@ jobs:
             --target "$HOST"
           python3 x.py build --stage 1 library/core library/alloc \
             --target "$WINCE_TARGET"
+          # Bootstrap puts the cargo tool in stage1-tools-bin, not in
+          # the stage1 sysroot; install it next to rustc so the bundle
+          # is a usable toolchain (rustc+cargo in one bin/).
+          ls "build/$HOST/stage1-tools-bin"
+          cp "build/$HOST/stage1-tools-bin/cargo" \
+            "build/$HOST/stage1/bin/cargo"
+          ls "build/$HOST/stage1/bin"
+          ls "build/$HOST/stage1/lib/rustlib/$WINCE_TARGET/lib"
 
       - name: Smoke test stage1 rustc (target list, no_std rlib)
         run: |
