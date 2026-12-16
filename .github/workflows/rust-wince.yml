@@ -68,7 +68,12 @@ env:
   BOOTSTRAP_SKIP_TARGET_SANITY: "1"
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # ubuntu-22.04 (OpenSSL 3.0, glibc 2.35), not ubuntu-latest: the
+    # stage1 cargo links the runner's libssl, and a cargo built on
+    # 24.04 requires OPENSSL_3.2.0 symbols, so it does not start on
+    # older hosts (measured: OpenSSL 3.0.13 VM). Building on 22.04
+    # keeps the bundle runnable on 22.04-and-newer hosts.
+    runs-on: ubuntu-22.04
     timeout-minutes: 360
     steps:
       # No submodules here: src/llvm-project must NOT be fetched (external
@@ -272,6 +277,19 @@ jobs:
           cat submodules.txt
           git submodule update --init --depth 1 -- $(cat submodules.txt)
 
+      - name: Vendor libc crate and patch backtrace (WinCE std)
+        # library/Cargo.toml patches crates-io libc to library/libc,
+        # generated here from libc 0.2.189 + the wince module
+        # (.github/wince/, LLM-generated; see its README). The
+        # backtrace submodule gets the COFF/mmap_unix selection patch
+        # the same way, instead of forking the submodule.
+        run: |
+          set -eux
+          sh .github/wince/vendor-libc.sh .
+          test -f library/libc/src/unix/wince/mod.rs
+          git -C library/backtrace apply ../../.github/wince/05-backtrace-wince.patch
+          grep -n wince library/backtrace/src/symbolize/gimli.rs
+
       - name: Provide compiler-rt sources for compiler_builtins
         # compiler_builtins' "c" feature compiles compiler-rt C/asm
         # sources and expects them under src/llvm-project/compiler-rt
@@ -426,11 +444,53 @@ jobs:
           name = "hello-cargo"
           version = "0.1.0"
           edition = "2021"
+          [dependencies]
+          pm = { path = "pm" }
+          EOF
+          mkdir -p /tmp/hello-cargo/pm/src
+          cat > /tmp/hello-cargo/pm/Cargo.toml <<'EOF'
+          [package]
+          name = "pm"
+          version = "0.1.0"
+          edition = "2021"
+          [lib]
+          proc-macro = true
+          EOF
+          cat > /tmp/hello-cargo/pm/src/lib.rs <<'EOF'
+          extern crate proc_macro;
+          #[proc_macro]
+          pub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+              "42".parse().unwrap()
+          }
+          EOF
+          cat > /tmp/hello-cargo/build.rs <<'EOF'
+          fn main() { println!("cargo:rustc-env=HELLO_BUILD=ok"); }
           EOF
           cat > /tmp/hello-cargo/src/main.rs <<'EOF'
+          use std::collections::HashMap;
+          use std::sync::{Arc, Mutex};
+          use std::sync::atomic::{AtomicU32, Ordering};
+          thread_local! { static TLS: std::cell::Cell<u32> = const { std::cell::Cell::new(7) }; }
           fn main() {
               let v: Vec<i32> = (0..10).collect();
-              println!("hello wince {}", v.iter().sum::<i32>());
+              let mut m = HashMap::new(); m.insert("k", v.iter().sum::<i32>());
+              let counter = Arc::new(AtomicU32::new(0));
+              let c = counter.clone();
+              let shared = Arc::new(Mutex::new(0));
+              let s = shared.clone();
+              let h = std::thread::spawn(move || {
+                  c.fetch_add(1, Ordering::SeqCst);
+                  *s.lock().unwrap() += 1;
+                  TLS.with(|t| t.get())
+              });
+              let tls = h.join().unwrap();
+              let caught = std::panic::catch_unwind(|| panic!("smoke")).is_err();
+              let now = std::time::SystemTime::now();
+              let args: Vec<String> = std::env::args().collect();
+              println!("hello wince {} {} {} {} {:?} {} {} {}",
+                  m["k"], counter.load(Ordering::SeqCst), tls, caught,
+                  now.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()),
+                  args.len(), env!("HELLO_BUILD"), pm::answer!());
           }
           EOF
           cat > /tmp/hello-cargo/.cargo/config.toml <<EOF
@@ -444,6 +504,34 @@ jobs:
           ls -lh "target/$WINCE_TARGET/debug/hello-cargo.exe"
           "$TOOLCHAIN/bin/llvm-readobj" --file-headers \
             "target/$WINCE_TARGET/debug/hello-cargo.exe"
+
+      - name: Smoke test cdylib with ordinal export via .def
+        if: ${{ inputs.build_wince_std }}
+        run: |
+          set -eux
+          STAGE1="$PWD/build/$HOST/stage1"
+          TOOLCHAIN="$PWD/llvm-toolchain/toolchain"
+          cat > /tmp/hello_dll.rs <<'EOF'
+          #[no_mangle]
+          pub extern "C" fn wince_answer() -> i32 { 42 }
+          #[no_mangle]
+          pub extern "C" fn wince_add(a: i32, b: i32) -> i32 { a + b }
+          EOF
+          cat > /tmp/hello_dll.def <<'EOF'
+          LIBRARY hello_dll
+          EXPORTS
+              wince_answer @1
+              wince_add @2
+          EOF
+          "$STAGE1/bin/rustc" --target "$WINCE_TARGET" --crate-type cdylib \
+            -C linker="$TOOLCHAIN/bin/clang" \
+            -C link-arg="-fuse-ld=lld" \
+            -C link-arg="--sysroot=$TOOLCHAIN/armv5te-unknown-wince" \
+            -C link-arg="/tmp/hello_dll.def" \
+            /tmp/hello_dll.rs -o /tmp/hello_dll.dll
+          ls -lh /tmp/hello_dll.dll
+          "$TOOLCHAIN/bin/llvm-readobj" --file-headers /tmp/hello_dll.dll
+          "$TOOLCHAIN/bin/llvm-readobj" --coff-exports /tmp/hello_dll.dll
 
       - name: Save cargo/bootstrap cache
         if: always()
