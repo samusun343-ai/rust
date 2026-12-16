@@ -88,3 +88,9 @@ rustc-std-workspace-std = { path = 'rustc-std-workspace-std' }
 
 # See comments in `library/windows-sys/Cargo.toml` for why this is patched
 windows-sys = { path = 'windows-sys' }
+# WinCE: libc needs target_os = "wince" definitions. library/libc is
+# vendored from libc 0.2.189 plus the wince module; it is generated
+# before the build by .github/wince/vendor-libc.sh (see
+# .github/wince/README.md). LLM-generated patch; not for upstream
+# submission without disclosure/review per rust LLM policy.
+libc = { path = 'libc' }

@@ -170,13 +170,13 @@ impl Command {
     // what `PROHIBITED` means here (e.g. if calls to these functions are
     // allowed to exist in dead code), but it sounds bad, so we go out of our
     // way to avoid that all-together.
-    #[cfg(any(target_os = "tvos", target_os = "watchos"))]
+    #[cfg(any(target_os = "tvos", target_os = "watchos", target_os = "wince"))]
     const ERR_APPLE_TV_WATCH_NO_FORK_EXEC: Error = io::const_error!(
         ErrorKind::Unsupported,
         "`fork`+`exec`-based process spawning is not supported on this target",
     );
 
-    #[cfg(any(target_os = "tvos", target_os = "watchos"))]
+    #[cfg(any(target_os = "tvos", target_os = "watchos", target_os = "wince"))]
     unsafe fn do_fork(&mut self) -> Result<pid_t, io::Error> {
         return Err(Self::ERR_APPLE_TV_WATCH_NO_FORK_EXEC);
     }
@@ -187,7 +187,8 @@ impl Command {
         target_os = "watchos",
         target_os = "tvos",
         target_os = "nto",
-        target_os = "qnx"
+        target_os = "qnx",
+        target_os = "wince"
     )))]
     unsafe fn do_fork(&mut self) -> Result<pid_t, io::Error> {
         cvt(libc::fork())
@@ -279,7 +280,7 @@ impl Command {
     // allocation). Instead we just close it manually. This will never
     // have the drop glue anyway because this code never returns (the
     // child will either exec() or invoke libc::exit)
-    #[cfg(not(any(target_os = "tvos", target_os = "watchos")))]
+    #[cfg(not(any(target_os = "tvos", target_os = "watchos", target_os = "wince")))]
     unsafe fn do_exec(
         &mut self,
         stdio: ChildPipes,
@@ -414,7 +415,7 @@ impl Command {
         Err(io::Error::last_os_error())
     }
 
-    #[cfg(any(target_os = "tvos", target_os = "watchos"))]
+    #[cfg(any(target_os = "tvos", target_os = "watchos", target_os = "wince"))]
     unsafe fn do_exec(
         &mut self,
         _stdio: ChildPipes,
@@ -432,6 +433,7 @@ impl Command {
         target_os = "qnx",
         target_vendor = "apple",
         target_os = "cygwin",
+        target_os = "wince",
     )))]
     fn posix_spawn(
         &mut self,
@@ -452,6 +454,7 @@ impl Command {
         target_os = "qnx",
         target_vendor = "apple",
         target_os = "cygwin",
+        target_os = "wince",
     ))]
     fn posix_spawn(
         &mut self,
@@ -612,7 +615,7 @@ impl Command {
         /// Some platforms can set a new working directory for a spawned process in the
         /// `posix_spawn` path. This function looks up the function pointer for adding
         /// such an action to a `posix_spawn_file_actions_t` struct.
-        #[cfg(not(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin")))]
+        #[cfg(not(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin", target_os = "wince")))]
         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
             use crate::sys::weak::weak;
 
@@ -648,7 +651,7 @@ impl Command {
         /// of the symbol at compile time or know about it upfront.
         ///
         /// Cygwin doesn't support weak symbol, so just link it.
-        #[cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin"))]
+        #[cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin", target_os = "wince"))]
         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
             // Our minimum required musl supports this function, so we can just use it.
             Some(libc::posix_spawn_file_actions_addchdir_np)

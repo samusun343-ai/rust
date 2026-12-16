@@ -86,6 +86,8 @@ mod platform {
     pub use crate::os::vita::*;
     #[cfg(target_os = "vxworks")]
     pub use crate::os::vxworks::*;
+    #[cfg(target_os = "wince")]
+    pub use crate::os::wince::*;
 }
 
 pub mod ffi;

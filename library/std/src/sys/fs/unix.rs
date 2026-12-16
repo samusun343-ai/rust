@@ -574,6 +574,7 @@ impl FileAttr {
         target_os = "hurd",
         target_os = "rtems",
         target_os = "nuttx",
+        target_os = "wince",
     )))]
     pub fn modified(&self) -> io::Result<SystemTime> {
         #[cfg(target_pointer_width = "32")]
@@ -600,6 +601,7 @@ impl FileAttr {
         target_os = "horizon",
         target_os = "hurd",
         target_os = "nuttx",
+        target_os = "wince",
         all(target_os = "vxworks", not(vxworks_lt_25_09))
     ))]
     pub fn modified(&self) -> io::Result<SystemTime> {
@@ -614,6 +616,7 @@ impl FileAttr {
         target_os = "hurd",
         target_os = "rtems",
         target_os = "nuttx",
+        target_os = "wince",
     )))]
     pub fn accessed(&self) -> io::Result<SystemTime> {
         #[cfg(target_pointer_width = "32")]
@@ -640,6 +643,7 @@ impl FileAttr {
         target_os = "horizon",
         target_os = "hurd",
         target_os = "nuttx",
+        target_os = "wince",
         all(target_os = "vxworks", not(vxworks_lt_25_09))
     ))]
     pub fn accessed(&self) -> io::Result<SystemTime> {
@@ -2398,18 +2402,29 @@ pub fn lchown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     Err(io::const_error!(io::ErrorKind::Unsupported, "lchown not supported by vxworks"))
 }
 
-#[cfg(not(any(target_os = "fuchsia", target_os = "vxworks", target_os = "wasi")))]
+#[cfg(not(any(
+    target_os = "fuchsia",
+    target_os = "vxworks",
+    target_os = "wasi",
+    target_os = "wince"
+)))]
 pub fn chroot(dir: &Path) -> io::Result<()> {
     run_path_with_cstr(dir, &|dir| cvt(unsafe { libc::chroot(dir.as_ptr()) }).map(|_| ()))
 }
 
-#[cfg(target_os = "vxworks")]
+#[cfg(any(target_os = "vxworks", target_os = "wince"))]
 pub fn chroot(dir: &Path) -> io::Result<()> {
     let _ = dir;
-    Err(io::const_error!(io::ErrorKind::Unsupported, "chroot not supported by vxworks"))
+    Err(io::const_error!(io::ErrorKind::Unsupported, "chroot not supported on this platform"))
 }
 
-#[cfg(not(target_os = "wasi"))]
+#[cfg(target_os = "wince")]
+pub fn mkfifo(path: &Path, mode: u32) -> io::Result<()> {
+    let _ = (path, mode);
+    Err(io::const_error!(io::ErrorKind::Unsupported, "mkfifo not supported on wince"))
+}
+
+#[cfg(not(any(target_os = "wasi", target_os = "wince")))]
 pub fn mkfifo(path: &Path, mode: u32) -> io::Result<()> {
     run_path_with_cstr(path, &|path| {
         cvt(unsafe { libc::mkfifo(path.as_ptr(), mode.try_into().unwrap()) }).map(|_| ())

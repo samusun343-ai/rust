@@ -282,6 +282,20 @@ pub fn current_exe() -> io::Result<PathBuf> {
     }
 }
 
+// WinCE has no /proc; the base libc provides getexecname() (the crt
+// already resolves the module path for argv[0]).
+#[cfg(target_os = "wince")]
+pub fn current_exe() -> io::Result<PathBuf> {
+    unsafe {
+        let ptr = libc::getexecname();
+        if ptr.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(PathBuf::from(OsStr::from_bytes(CStr::from_ptr(ptr).to_bytes())))
+        }
+    }
+}
+
 #[cfg(any(target_os = "nto", target_os = "qnx"))]
 pub fn current_exe() -> io::Result<PathBuf> {
     let mut e = crate::fs::read("/proc/self/exefile")?;
