@@ -463,6 +463,15 @@ jobs:
           set -eux
           STAGE1="$PWD/build/$HOST/stage1"
           TOOLCHAIN="$PWD/llvm-toolchain/toolchain"
+          # x.py library/std recreates the stage1 sysroot and drops
+          # the cargo copy (and bundled OpenSSL) placed there earlier
+          # (run 49723689004); restore before use/packaging.
+          if [ ! -x "$STAGE1/bin/cargo" ]; then
+            cp "build/$HOST/stage1-tools-bin/cargo" "$STAGE1/bin/cargo"
+            cp -L /usr/lib/x86_64-linux-gnu/libssl.so.3 \
+                  /usr/lib/x86_64-linux-gnu/libcrypto.so.3 "$STAGE1/lib/"
+            patchelf --set-rpath '$ORIGIN/../lib' "$STAGE1/bin/cargo"
+          fi
           mkdir -p /tmp/hello-cargo/src /tmp/hello-cargo/.cargo
           cat > /tmp/hello-cargo/Cargo.toml <<'EOF'
           [package]
@@ -575,6 +584,15 @@ jobs:
         run: |
           set -eux
           STAGE1="build/$HOST/stage1"
+          # x.py library/std recreates the stage1 sysroot and drops
+          # the cargo copy (and bundled OpenSSL) placed there earlier
+          # (run 49723689004); restore before use/packaging.
+          if [ ! -x "$STAGE1/bin/cargo" ]; then
+            cp "build/$HOST/stage1-tools-bin/cargo" "$STAGE1/bin/cargo"
+            cp -L /usr/lib/x86_64-linux-gnu/libssl.so.3 \
+                  /usr/lib/x86_64-linux-gnu/libcrypto.so.3 "$STAGE1/lib/"
+            patchelf --set-rpath '$ORIGIN/../lib' "$STAGE1/bin/cargo"
+          fi
           mkdir -p bundle
           # Move (not copy) to avoid doubling disk use; no later step
           # needs these trees in place.
