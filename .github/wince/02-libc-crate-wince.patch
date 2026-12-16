@@ -1,0 +1,1055 @@
+diff --git a/build.rs b/build.rs
+index 67da9c6..74cfdd7 100644
+--- a/build.rs
++++ b/build.rs
+@@ -47,6 +47,7 @@ const CHECK_CFG_EXTRA: &[(&str, &[&str])] = &[
+         "target_os",
+         &[
+             "switch", "aix", "ohos", "hurd", "rtems", "visionos", "nuttx", "cygwin", "qurt", "qnx",
++            "wince",
+         ],
+     ),
+     (
+diff --git a/src/new/mod.rs b/src/new/mod.rs
+index f4387e7..481a2f0 100644
+--- a/src/new/mod.rs
++++ b/src/new/mod.rs
+@@ -128,6 +128,9 @@ cfg_if! {
+     } else if #[cfg(target_os = "vxworks")] {
+         mod vxworks;
+         pub(crate) use vxworks::*;
++    } else if #[cfg(target_os = "wince")] {
++        mod wince;
++        pub(crate) use wince::*;
+     } else if #[cfg(target_os = "wasi")] {
+         mod wasi;
+         // pub(crate) use wasi::*;
+diff --git a/src/new/wince/mod.rs b/src/new/wince/mod.rs
+new file mode 100644
+index 0000000..a75edc3
+--- /dev/null
++++ b/src/new/wince/mod.rs
+@@ -0,0 +1,5 @@
++//! Windows CE with the LLVM WinCE toolchain sysroot (LLVM libc + POSIX
++//! layer). Definitions live in `crate::unix::wince`; this module only
++//! supplies the `unistd.h` surface the new module tree expects.
++
++pub(crate) mod unistd;
+diff --git a/src/new/wince/unistd.rs b/src/new/wince/unistd.rs
+new file mode 100644
+index 0000000..8d55ee5
+--- /dev/null
++++ b/src/new/wince/unistd.rs
+@@ -0,0 +1,7 @@
++//! Header: `unistd.h`
++
++pub use crate::new::common::posix::unistd::{
++    STDERR_FILENO,
++    STDIN_FILENO,
++    STDOUT_FILENO,
++};
+diff --git a/src/unix/mod.rs b/src/unix/mod.rs
+index 6c64020..19e2e84 100644
+--- a/src/unix/mod.rs
++++ b/src/unix/mod.rs
+@@ -2514,6 +2514,9 @@ cfg_if! {
+     } else if #[cfg(target_os = "nuttx")] {
+         mod nuttx;
+         pub use self::nuttx::*;
++    } else if #[cfg(target_os = "wince")] {
++        mod wince;
++        pub use self::wince::*;
+     } else {
+         // Unknown target_os
+     }
+diff --git a/src/unix/wince/mod.rs b/src/unix/wince/mod.rs
+new file mode 100644
+index 0000000..cec415c
+--- /dev/null
++++ b/src/unix/wince/mod.rs
+@@ -0,0 +1,985 @@
++//! Definitions for Windows CE (`target_os = "wince"`) with the LLVM WinCE
++//! toolchain sysroot (LLVM libc + POSIX/pthread/socket layer over coredll/ws2).
++//!
++//! Every type size, alignment, field offset and constant value in this file
++//! was measured against that sysroot's headers with the toolchain clang
++//! (`-target armv5te-unknown-wince`, sizeof/_Alignof/offsetof probe), not
++//! copied from another OS module. Notable measured facts:
++//! - `wchar_t`/`wint_t` are 2 bytes, `time_t`/`off_t`/`suseconds_t` 8 bytes,
++//!   `dev_t` 8 bytes, `ino_t`/`nlink_t`/`blksize_t`/`blkcnt_t` are
++//!   pointer-sized (4 bytes here), `socklen_t` is `unsigned long` (4 bytes).
++//! - Socket constants use the ws2 numbering where the sysroot does
++//!   (`AF_INET6 = 23`, `SOL_SOCKET = 65535`, `SO_*` in the 0x1000 range).
++//! - `struct sockaddr` is the placeholder form (`sa_data[1]`, size 4) and
++//!   `struct sockaddr_storage` is 132 bytes; `struct dirent` has no
++//!   `d_off`/`d_reclen` and `d_name` is at offset 5.
++//! - `struct stat` embeds three `timespec`s (size 104, align 8); there is
++//!   no `statx` and no `st_birthtime`.
++//!
++//! Functions marked `// BASE-ADD` are declared here because std/ecosystem
++//! code needs the declaration, but the current sysroot does not yet export
++//! the symbol; they are the base-libc addition list (see the toolchain
++//! design notes). Calling one before the base lands is a link error, never
++//! a silent wrong answer.
++
++use crate::prelude::*;
++use crate::{cc_t, gid_t, in6_addr, in_addr_t, in_port_t, pid_t, timespec, uid_t, DIR};
++
++pub type wchar_t = u16;
++pub type wint_t = u16;
++pub type time_t = i64;
++pub type clock_t = c_long;
++pub type off_t = i64;
++pub type dev_t = u64;
++pub type ino_t = usize;
++pub type mode_t = c_uint;
++pub type nlink_t = usize;
++pub type blksize_t = isize;
++pub type blkcnt_t = isize;
++pub type socklen_t = c_ulong;
++pub type sa_family_t = u16;
++pub type clockid_t = c_int;
++pub type key_t = i32;
++pub type suseconds_t = i64;
++pub type useconds_t = c_uint;
++pub type pthread_t = c_uint;
++pub type pthread_key_t = c_uint;
++pub type pthread_once_t = c_uint;
++pub type nfds_t = c_uint;
++pub type rlim_t = u64;
++pub type fsblkcnt_t = u64;
++pub type fsfilcnt_t = u64;
++pub type speed_t = c_uint;
++pub type tcflag_t = c_uint;
++pub type sig_atomic_t = c_int;
++pub type timer_t = *mut c_void;
++pub type cpu_set_t = [c_ulong; 32];
++pub type id_t = c_uint;
++
++s! {
++    // sys/stat.h (size 104, align 8)
++    pub struct stat {
++        pub st_dev: dev_t,
++        pub st_ino: ino_t,
++        pub st_mode: mode_t,
++        pub st_nlink: nlink_t,
++        pub st_uid: uid_t,
++        pub st_gid: gid_t,
++        __pad0: Padding<u32>,
++        pub st_rdev: dev_t,
++        pub st_size: off_t,
++        pub st_atim: timespec,
++        pub st_mtim: timespec,
++        pub st_ctim: timespec,
++        pub st_blksize: blksize_t,
++        pub st_blocks: blkcnt_t,
++    }
++
++    // dirent.h (size 8; d_name at offset 5, NUL-terminated, use strlen)
++    pub struct dirent {
++        pub d_ino: ino_t,
++        pub d_type: u8,
++        pub d_name: [c_char; 1],
++    }
++
++    // sys/socket.h
++    pub struct sockaddr {
++        pub sa_family: sa_family_t,
++        pub sa_data: [c_char; 1],
++        __pad0: Padding<u8>,
++    }
++
++    pub struct sockaddr_storage {
++        pub ss_family: sa_family_t,
++        __ss_padding: [u8; 130],
++    }
++
++    pub struct sockaddr_un {
++        pub sun_family: sa_family_t,
++        pub sun_path: [c_char; 108],
++    }
++
++    pub struct msghdr {
++        pub msg_name: *mut c_void,
++        pub msg_namelen: socklen_t,
++        pub msg_iov: *mut crate::iovec,
++        pub msg_iovlen: size_t,
++        pub msg_control: *mut c_void,
++        pub msg_controllen: size_t,
++        pub msg_flags: c_int,
++    }
++
++    pub struct cmsghdr {
++        pub cmsg_len: size_t,
++        pub cmsg_level: c_int,
++        pub cmsg_type: c_int,
++    }
++
++    // netinet/in.h
++    pub struct sockaddr_in {
++        pub sin_family: sa_family_t,
++        pub sin_port: in_port_t,
++        pub sin_addr: in_addr,
++        pub sin_zero: [u8; 8],
++    }
++
++    pub struct sockaddr_in6 {
++        pub sin6_family: sa_family_t,
++        pub sin6_port: in_port_t,
++        pub sin6_flowinfo: u32,
++        pub sin6_addr: in6_addr,
++        pub sin6_scope_id: u32,
++    }
++
++    // netdb.h (ai_addr before ai_canonname, as in the sysroot header)
++    pub struct addrinfo {
++        pub ai_flags: c_int,
++        pub ai_family: c_int,
++        pub ai_socktype: c_int,
++        pub ai_protocol: c_int,
++        pub ai_addrlen: socklen_t,
++        pub ai_addr: *mut sockaddr,
++        pub ai_canonname: *mut c_char,
++        pub ai_next: *mut addrinfo,
++    }
++
++    // signal.h: sigset_t is 16 bytes (__NSIGSET_WORDS = 4, NSIG = 32)
++    pub struct sigset_t {
++        __val: [c_ulong; 4],
++    }
++
++    pub struct sigaction {
++        pub sa_sigaction: Option<
++            unsafe extern "C" fn(c_int, *mut crate::siginfo_t, *mut c_void),
++        >,
++        pub sa_mask: sigset_t,
++        pub sa_flags: c_int,
++    }
++
++    pub struct stack_t {
++        pub ss_sp: *mut c_void,
++        pub ss_flags: c_int,
++        pub ss_size: size_t,
++    }
++
++    // sys/statvfs.h
++    pub struct statvfs {
++        pub f_bsize: c_ulong,
++        pub f_frsize: c_ulong,
++        pub f_blocks: fsblkcnt_t,
++        pub f_bfree: fsblkcnt_t,
++        pub f_bavail: fsblkcnt_t,
++        pub f_files: fsfilcnt_t,
++        pub f_ffree: fsfilcnt_t,
++        pub f_favail: fsfilcnt_t,
++        pub f_fsid: c_ulong,
++        pub f_flag: c_ulong,
++        pub f_namemax: c_ulong,
++    }
++
++    // fcntl.h: l_type/l_whence are int16 in this sysroot
++    pub struct flock {
++        pub l_type: i16,
++        pub l_whence: i16,
++        __pad0: Padding<u32>,
++        pub l_start: off_t,
++        pub l_len: off_t,
++        pub l_pid: pid_t,
++        __pad1: Padding<u32>,
++    }
++
++    // pwd.h / grp.h (no passwd database on the device; see BASE-ADD note)
++    pub struct passwd {
++        pub pw_name: *mut c_char,
++        pub pw_passwd: *mut c_char,
++        pub pw_uid: uid_t,
++        pub pw_gid: gid_t,
++        pub pw_gecos: *mut c_char,
++        pub pw_dir: *mut c_char,
++        pub pw_shell: *mut c_char,
++    }
++
++    // sys/utsname.h
++    pub struct utsname {
++        pub sysname: [c_char; 1024],
++        pub nodename: [c_char; 1024],
++        pub release: [c_char; 1024],
++        pub version: [c_char; 1024],
++        pub machine: [c_char; 1024],
++    }
++
++    // termios.h (no tty on the device; layout from the sysroot header)
++    pub struct termios {
++        pub c_iflag: tcflag_t,
++        pub c_oflag: tcflag_t,
++        pub c_cflag: tcflag_t,
++        pub c_lflag: tcflag_t,
++        pub c_cc: [cc_t; 32],
++        pub c_ispeed: speed_t,
++        pub c_ospeed: speed_t,
++    }
++
++    pub struct sched_param {
++        pub sched_priority: c_int,
++    }
++
++    // pthread.h opaque types, sizes/alignments measured from the sysroot:
++    // attr 28/4, mutex 88/8, mutexattr 12/4, cond 88/8, condattr 8/4,
++    // rwlock 96/8, rwlockattr 8/4, barrier 192/4, barrierattr 4/4,
++    // spinlock 12/4. The [u64; N] forms give the measured alignment.
++    pub struct pthread_attr_t {
++        __val: [usize; 7],
++    }
++    pub struct pthread_mutex_t {
++        __val: [u64; 11],
++    }
++    pub struct pthread_mutexattr_t {
++        __val: [usize; 3],
++    }
++    pub struct pthread_cond_t {
++        __val: [u64; 11],
++    }
++    pub struct pthread_condattr_t {
++        __val: [usize; 2],
++    }
++    pub struct pthread_rwlock_t {
++        __val: [u64; 12],
++    }
++    pub struct pthread_rwlockattr_t {
++        __val: [usize; 2],
++    }
++    pub struct pthread_barrier_t {
++        __val: [usize; 48],
++    }
++    pub struct pthread_barrierattr_t {
++        __val: [usize; 1],
++    }
++    pub struct pthread_spinlock_t {
++        __val: [usize; 3],
++    }
++
++    // semaphore.h: no sem_* in the sysroot yet (BASE-ADD); opaque storage.
++    pub struct sem_t {
++        __val: [usize; 8],
++    }
++
++    // spawn.h: the sysroot header still has placeholder layouts, so these
++    // sizes are the contract the base implementation must adopt
++    // (attr: flags/pgroup/sigdefault/sigmask + room; actions: list head).
++    pub struct posix_spawnattr_t {
++        __val: [usize; 8],
++    }
++    pub struct posix_spawn_file_actions_t {
++        __val: [usize; 4],
++    }
++
++
++    // time.h (tm_gmtoff/tm_zone present under __WINCE__)
++    pub struct tm {
++        pub tm_sec: c_int,
++        pub tm_min: c_int,
++        pub tm_hour: c_int,
++        pub tm_mday: c_int,
++        pub tm_mon: c_int,
++        pub tm_year: c_int,
++        pub tm_wday: c_int,
++        pub tm_yday: c_int,
++        pub tm_isdst: c_int,
++        pub tm_gmtoff: c_long,
++        pub tm_zone: *const c_char,
++    }
++
++
++    pub struct in_addr {
++        pub s_addr: in_addr_t,
++    }
++
++    // sys/select.h: FD_SETSIZE = 1024
++    pub struct fd_set {
++        pub fds_bits: [c_ulong; 32],
++    }
++
++    // signal.h (size 140 measured)
++    pub struct siginfo_t {
++        pub si_signo: c_int,
++        pub si_errno: c_int,
++        pub si_code: c_int,
++        __pad: [c_int; 32],
++    }
++
++    // locale.h
++    pub struct lconv {
++        pub decimal_point: *mut c_char,
++        pub thousands_sep: *mut c_char,
++        pub grouping: *mut c_char,
++        pub mon_decimal_point: *mut c_char,
++        pub mon_thousands_sep: *mut c_char,
++        pub mon_grouping: *mut c_char,
++        pub positive_sign: *mut c_char,
++        pub negative_sign: *mut c_char,
++        pub currency_symbol: *mut c_char,
++        pub frac_digits: c_char,
++        pub p_cs_precedes: c_char,
++        pub n_cs_precedes: c_char,
++        pub p_sep_by_space: c_char,
++        pub n_sep_by_space: c_char,
++        pub p_sign_posn: c_char,
++        pub n_sign_posn: c_char,
++        pub int_curr_symbol: *mut c_char,
++        pub int_frac_digits: c_char,
++        pub int_p_cs_precedes: c_char,
++        pub int_n_cs_precedes: c_char,
++        pub int_p_sep_by_space: c_char,
++        pub int_n_sep_by_space: c_char,
++        pub int_p_sign_posn: c_char,
++        pub int_n_sign_posn: c_char,
++    }
++
++    // dlfcn.h
++    pub struct Dl_info {
++        pub dli_fname: *const c_char,
++        pub dli_fbase: *mut c_void,
++        pub dli_sname: *const c_char,
++        pub dli_saddr: *mut c_void,
++    }
++}
++
++// Constants measured from the sysroot headers (see module docs).
++pub const AF_INET: c_int = 2;
++pub const AF_INET6: c_int = 23;
++pub const AF_LOCAL: c_int = 1;
++pub const AF_UNIX: c_int = 1;
++pub const AF_UNSPEC: c_int = 0;
++pub const AI_ADDRCONFIG: c_int = 1024;
++pub const AI_ALL: c_int = 256;
++pub const AI_CANONNAME: c_int = 2;
++pub const AI_NUMERICHOST: c_int = 4;
++pub const AI_NUMERICSERV: c_int = 8;
++pub const AI_PASSIVE: c_int = 1;
++pub const AI_V4MAPPED: c_int = 2048;
++pub const AT_EACCESS: c_int = 512;
++pub const AT_FDCWD: c_int = -100;
++pub const AT_REMOVEDIR: c_int = 512;
++pub const AT_SYMLINK_NOFOLLOW: c_int = 256;
++pub const CLOCK_MONOTONIC: c_int = 1;
++pub const CLOCK_PROCESS_CPUTIME_ID: c_int = 2;
++pub const CLOCK_REALTIME: c_int = 0;
++pub const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
++pub const E2BIG: c_int = 7;
++pub const EACCES: c_int = 13;
++pub const EADDRINUSE: c_int = 98;
++pub const EADDRNOTAVAIL: c_int = 99;
++pub const EAFNOSUPPORT: c_int = 97;
++pub const EAGAIN: c_int = 11;
++pub const EAI_AGAIN: c_int = -3;
++pub const EAI_BADFLAGS: c_int = -1;
++pub const EAI_FAIL: c_int = -4;
++pub const EAI_FAMILY: c_int = -6;
++pub const EAI_MEMORY: c_int = -10;
++pub const EAI_NONAME: c_int = -2;
++pub const EAI_OVERFLOW: c_int = -12;
++pub const EAI_SERVICE: c_int = -8;
++pub const EAI_SOCKTYPE: c_int = -7;
++pub const EAI_SYSTEM: c_int = -11;
++pub const EALREADY: c_int = 114;
++pub const EBADF: c_int = 9;
++pub const EBUSY: c_int = 16;
++pub const ECANCELED: c_int = 125;
++pub const ECHILD: c_int = 10;
++pub const ECONNABORTED: c_int = 103;
++pub const ECONNREFUSED: c_int = 111;
++pub const ECONNRESET: c_int = 104;
++pub const EDEADLK: c_int = 35;
++pub const EDESTADDRREQ: c_int = 89;
++pub const EDOM: c_int = 33;
++pub const EEXIST: c_int = 17;
++pub const EFAULT: c_int = 14;
++pub const EFBIG: c_int = 27;
++pub const EHOSTUNREACH: c_int = 113;
++pub const EILSEQ: c_int = 84;
++pub const EINPROGRESS: c_int = 115;
++pub const EINTR: c_int = 4;
++pub const EINVAL: c_int = 22;
++pub const EIO: c_int = 5;
++pub const EISCONN: c_int = 106;
++pub const EISDIR: c_int = 21;
++pub const ELOOP: c_int = 40;
++pub const EMFILE: c_int = 24;
++pub const EMLINK: c_int = 31;
++pub const EMSGSIZE: c_int = 90;
++pub const ENAMETOOLONG: c_int = 36;
++pub const ENETDOWN: c_int = 100;
++pub const ENETUNREACH: c_int = 101;
++pub const ENFILE: c_int = 23;
++pub const ENOBUFS: c_int = 105;
++pub const ENODEV: c_int = 19;
++pub const ENOENT: c_int = 2;
++pub const ENOEXEC: c_int = 8;
++pub const ENOLCK: c_int = 37;
++pub const ENOMEM: c_int = 12;
++pub const ENOPROTOOPT: c_int = 92;
++pub const ENOSPC: c_int = 28;
++pub const ENOSYS: c_int = 38;
++pub const ENOTCONN: c_int = 107;
++pub const ENOTDIR: c_int = 20;
++pub const ENOTEMPTY: c_int = 39;
++pub const ENOTSOCK: c_int = 88;
++pub const ENOTSUP: c_int = 95;
++pub const ENOTTY: c_int = 25;
++pub const ENXIO: c_int = 6;
++pub const EOPNOTSUPP: c_int = 95;
++pub const EOVERFLOW: c_int = 75;
++pub const EPERM: c_int = 1;
++pub const EPIPE: c_int = 32;
++pub const EPROTO: c_int = 71;
++pub const EPROTONOSUPPORT: c_int = 93;
++pub const EPROTOTYPE: c_int = 91;
++pub const ERANGE: c_int = 34;
++pub const EROFS: c_int = 30;
++pub const ESPIPE: c_int = 29;
++pub const ESRCH: c_int = 3;
++pub const ETIMEDOUT: c_int = 110;
++pub const EWOULDBLOCK: c_int = 11;
++pub const EXDEV: c_int = 18;
++pub const FD_SETSIZE: c_int = 1024;
++pub const F_DUPFD: c_int = 0;
++pub const F_DUPFD_CLOEXEC: c_int = 1030;
++pub const F_GETFD: c_int = 1;
++pub const F_GETFL: c_int = 3;
++pub const F_GETLK: c_int = 5;
++pub const F_OK: c_int = 0;
++pub const F_RDLCK: c_int = 0;
++pub const F_SETFD: c_int = 2;
++pub const F_SETFL: c_int = 4;
++pub const F_SETLK: c_int = 6;
++pub const F_SETLKW: c_int = 7;
++pub const F_UNLCK: c_int = 2;
++pub const F_WRLCK: c_int = 1;
++pub const GRND_NONBLOCK: c_int = 1;
++pub const GRND_RANDOM: c_int = 2;
++pub const IOV_MAX: c_int = 1024;
++pub const IPPROTO_RAW: c_int = 255;
++pub const LOCK_EX: c_int = 2;
++pub const LOCK_NB: c_int = 4;
++pub const LOCK_SH: c_int = 1;
++pub const LOCK_UN: c_int = 8;
++pub const MAP_FAILED: *mut c_void = -1_isize as *mut c_void;
++pub const MAP_ANON: c_int = 32;
++pub const MAP_ANONYMOUS: c_int = 32;
++pub const MAP_FIXED: c_int = 16;
++pub const MAP_PRIVATE: c_int = 2;
++pub const MAP_SHARED: c_int = 1;
++pub const MSG_CTRUNC: c_int = 8;
++pub const MSG_DONTROUTE: c_int = 4;
++pub const MSG_DONTWAIT: c_int = 64;
++pub const MSG_NOSIGNAL: c_int = 16384;
++pub const MSG_OOB: c_int = 1;
++pub const MSG_PEEK: c_int = 2;
++pub const MSG_TRUNC: c_int = 32;
++pub const MSG_WAITALL: c_int = 256;
++pub const NAME_MAX: c_int = 255;
++pub const NI_DGRAM: c_int = 16;
++pub const NI_MAXHOST: c_int = 1025;
++pub const NI_MAXSERV: c_int = 32;
++pub const NI_NAMEREQD: c_int = 4;
++pub const NI_NUMERICHOST: c_int = 2;
++pub const NI_NUMERICSERV: c_int = 8;
++pub const OPEN_MAX: c_int = 1024;
++pub const O_ACCMODE: c_int = 3;
++pub const O_APPEND: c_int = 1024;
++pub const O_BINARY: c_int = 32768;
++pub const O_CLOEXEC: c_int = 524288;
++pub const O_CREAT: c_int = 64;
++pub const O_DIRECTORY: c_int = 65536;
++pub const O_EXCL: c_int = 128;
++pub const O_NOFOLLOW: c_int = 131072;
++pub const O_NONBLOCK: c_int = 2048;
++pub const O_RDONLY: c_int = 0;
++pub const O_RDWR: c_int = 2;
++pub const O_TEXT: c_int = 16384;
++pub const O_TRUNC: c_int = 512;
++pub const O_WRONLY: c_int = 1;
++pub const PATH_MAX: c_int = 1024;
++pub const POLLERR: c_short = 8;
++pub const POLLHUP: c_short = 16;
++pub const POLLIN: c_short = 1;
++pub const POLLNVAL: c_short = 32;
++pub const POLLOUT: c_short = 4;
++pub const POLLPRI: c_short = 2;
++pub const POLLRDBAND: c_short = 128;
++pub const POLLRDNORM: c_short = 64;
++pub const POLLWRBAND: c_short = 512;
++pub const POLLWRNORM: c_short = 256;
++pub const PROT_EXEC: c_int = 4;
++pub const PROT_NONE: c_int = 0;
++pub const PROT_READ: c_int = 1;
++pub const PROT_WRITE: c_int = 2;
++pub const PTHREAD_CREATE_DETACHED: c_int = 1;
++pub const PTHREAD_CREATE_JOINABLE: c_int = 0;
++pub const PTHREAD_DESTRUCTOR_ITERATIONS: c_int = 4;
++pub const PTHREAD_KEYS_MAX: c_int = 128;
++pub const PTHREAD_MUTEX_DEFAULT: c_int = 0;
++pub const PTHREAD_MUTEX_ERRORCHECK: c_int = 2;
++pub const PTHREAD_MUTEX_NORMAL: c_int = 0;
++pub const PTHREAD_MUTEX_RECURSIVE: c_int = 1;
++pub const PTHREAD_PROCESS_PRIVATE: c_int = 0;
++pub const PTHREAD_PROCESS_SHARED: c_int = 1;
++pub const PTHREAD_STACK_MIN: usize = 16384;
++pub const RTLD_GLOBAL: c_int = 256;
++pub const RTLD_LAZY: c_int = 1;
++pub const RTLD_LOCAL: c_int = 0;
++pub const RTLD_NOW: c_int = 2;
++pub const R_OK: c_int = 4;
++pub const SA_NOCLDSTOP: c_int = 1;
++pub const SA_NOCLDWAIT: c_int = 2;
++pub const SA_NODEFER: c_int = 1073741824;
++pub const SA_ONSTACK: c_int = 134217728;
++pub const SA_RESETHAND: c_int = -2147483648;
++pub const SA_RESTART: c_int = 268435456;
++pub const SA_SIGINFO: c_int = 4;
++pub const SCHED_FIFO: c_int = 1;
++pub const SCHED_OTHER: c_int = 0;
++pub const SCHED_RR: c_int = 2;
++pub const SEEK_CUR: c_int = 1;
++pub const SEEK_END: c_int = 2;
++pub const SEEK_SET: c_int = 0;
++pub const SHUT_RD: c_int = 0;
++pub const SHUT_RDWR: c_int = 2;
++pub const SHUT_WR: c_int = 1;
++pub const SIGABRT: c_int = 6;
++pub const SIGALRM: c_int = 14;
++pub const SIGBUS: c_int = 7;
++pub const SIGCHLD: c_int = 17;
++pub const SIGCONT: c_int = 18;
++pub const SIGFPE: c_int = 8;
++pub const SIGHUP: c_int = 1;
++pub const SIGILL: c_int = 4;
++pub const SIGINT: c_int = 2;
++pub const SIGIO: c_int = 29;
++pub const SIGKILL: c_int = 9;
++pub const SIGPIPE: c_int = 13;
++pub const SIGPROF: c_int = 27;
++pub const SIGPWR: c_int = 30;
++pub const SIGQUIT: c_int = 3;
++pub const SIGSEGV: c_int = 11;
++pub const SIGSTKFLT: c_int = 16;
++pub const SIGSTOP: c_int = 19;
++pub const SIGSYS: c_int = 31;
++pub const SIGTERM: c_int = 15;
++pub const SIGTRAP: c_int = 5;
++pub const SIGTSTP: c_int = 20;
++pub const SIGTTIN: c_int = 21;
++pub const SIGTTOU: c_int = 22;
++pub const SIGURG: c_int = 23;
++pub const SIGUSR1: c_int = 10;
++pub const SIGUSR2: c_int = 12;
++pub const SIGVTALRM: c_int = 26;
++pub const SIGWINCH: c_int = 28;
++pub const SIGXCPU: c_int = 24;
++pub const SIGXFSZ: c_int = 25;
++pub const SIG_BLOCK: c_int = 0;
++pub const SIG_SETMASK: c_int = 2;
++pub const SIG_UNBLOCK: c_int = 1;
++pub const SOCK_CLOEXEC: c_int = 524288;
++pub const SOCK_DGRAM: c_int = 2;
++pub const SOCK_NONBLOCK: c_int = 2048;
++pub const SOCK_RAW: c_int = 3;
++pub const SOCK_SEQPACKET: c_int = 5;
++pub const SOCK_STREAM: c_int = 1;
++pub const SOL_SOCKET: c_int = 65535;
++pub const SOMAXCONN: c_int = 2147483647;
++pub const SO_ACCEPTCONN: c_int = 2;
++pub const SO_BROADCAST: c_int = 32;
++pub const SO_DONTROUTE: c_int = 16;
++pub const SO_ERROR: c_int = 4103;
++pub const SO_KEEPALIVE: c_int = 8;
++pub const SO_LINGER: c_int = 128;
++pub const SO_OOBINLINE: c_int = 256;
++pub const SO_RCVBUF: c_int = 4098;
++pub const SO_RCVTIMEO: c_int = 4102;
++pub const SO_REUSEADDR: c_int = 4;
++pub const SO_SNDBUF: c_int = 4097;
++pub const SO_SNDTIMEO: c_int = 4101;
++pub const SO_TYPE: c_int = 4104;
++pub const S_IFBLK: mode_t = 24576;
++pub const S_IFCHR: mode_t = 8192;
++pub const S_IFDIR: mode_t = 16384;
++pub const S_IFIFO: mode_t = 4096;
++pub const S_IFLNK: mode_t = 40960;
++pub const S_IFMT: mode_t = 61440;
++pub const S_IFREG: mode_t = 32768;
++pub const S_IFSOCK: mode_t = 49152;
++pub const S_IRGRP: mode_t = 32;
++pub const S_IROTH: mode_t = 4;
++pub const S_IRUSR: mode_t = 256;
++pub const S_IRWXG: mode_t = 56;
++pub const S_IRWXO: mode_t = 7;
++pub const S_IRWXU: mode_t = 448;
++pub const S_IWGRP: mode_t = 16;
++pub const S_IWOTH: mode_t = 2;
++pub const S_IWUSR: mode_t = 128;
++pub const S_IXGRP: mode_t = 8;
++pub const S_IXOTH: mode_t = 1;
++pub const S_IXUSR: mode_t = 64;
++pub const TCP_MAXSEG: c_int = 2;
++pub const TCP_NODELAY: c_int = 1;
++pub const TIOCGWINSZ: c_int = 21523;
++pub const UTIME_NOW: c_int = 1073741823;
++pub const UTIME_OMIT: c_int = 1073741822;
++pub const WNOHANG: c_int = 1;
++pub const WUNTRACED: c_int = 2;
++pub const W_OK: c_int = 2;
++pub const X_OK: c_int = 1;
++pub const _SC_CLK_TCK: c_int = 2;
++pub const _SC_OPEN_MAX: c_int = 1;
++pub const _SC_PAGESIZE: c_int = 0;
++pub const _SC_PAGE_SIZE: c_int = 0;
++
++// BASE-ADD constants: not in the sysroot headers yet; values chosen to
++// extend the existing numbering and recorded here as the contract.
++pub const _SC_NPROCESSORS_ONLN: c_int = 4;
++pub const _SC_NPROCESSORS_CONF: c_int = 5;
++pub const _SC_HOST_NAME_MAX: c_int = 6;
++pub const _SC_GETPW_R_SIZE_MAX: c_int = 7;
++pub const _SC_THREAD_STACK_MIN: c_int = 8;
++pub const _SC_PHYS_PAGES: c_int = 9;
++pub const _SC_AVPHYS_PAGES: c_int = 10;
++pub const HOST_NAME_MAX: c_int = 255;
++pub const LOGIN_NAME_MAX: c_int = 256;
++pub const PIPE_BUF: c_int = 512;
++pub const NGROUPS_MAX: c_int = 32;
++pub const ARG_MAX: c_int = 32768;
++pub const TIMER_ABSTIME: c_int = 1;
++pub const WEXITED: c_int = 4;
++pub const WCONTINUED: c_int = 8;
++pub const WNOWAIT: c_int = 0x01000000;
++pub const GRND_INSECURE: c_int = 4;
++pub const POSIX_SPAWN_RESETIDS: c_int = 1;
++pub const POSIX_SPAWN_SETPGROUP: c_int = 2;
++pub const POSIX_SPAWN_SETSIGDEF: c_int = 4;
++pub const POSIX_SPAWN_SETSIGMASK: c_int = 8;
++pub const POSIX_SPAWN_SETSCHEDPARAM: c_int = 16;
++pub const POSIX_SPAWN_SETSCHEDULER: c_int = 32;
++pub const POSIX_SPAWN_USEVFORK: c_int = 64;
++pub const POSIX_SPAWN_SETSID: c_int = 128;
++pub const PTHREAD_CANCEL_ENABLE: c_int = 0;
++pub const PTHREAD_CANCEL_DISABLE: c_int = 1;
++pub const PTHREAD_CANCEL_DEFERRED: c_int = 0;
++pub const PTHREAD_CANCEL_ASYNCHRONOUS: c_int = 1;
++pub const ENOMSG: c_int = 42;
++pub const EIDRM: c_int = 43;
++pub const ENOSTR: c_int = 60;
++pub const ENODATA: c_int = 61;
++pub const ETIME: c_int = 62;
++pub const ENOSR: c_int = 63;
++pub const EBADMSG: c_int = 74;
++pub const ESTALE: c_int = 116;
++pub const EDQUOT: c_int = 122;
++pub const EOWNERDEAD: c_int = 130;
++pub const ENOTRECOVERABLE: c_int = 131;
++
++pub const PTHREAD_MUTEX_INITIALIZER: pthread_mutex_t = pthread_mutex_t { __val: [0; 11] };
++pub const PTHREAD_COND_INITIALIZER: pthread_cond_t = pthread_cond_t { __val: [0; 11] };
++pub const PTHREAD_RWLOCK_INITIALIZER: pthread_rwlock_t = pthread_rwlock_t { __val: [0; 12] };
++pub const PTHREAD_ONCE_INIT: pthread_once_t = 0;
++pub const SCM_RIGHTS: c_int = 1;
++pub const SCM_CREDENTIALS: c_int = 2;
++pub const MSG_CMSG_CLOEXEC: c_int = 0x40000000;
++pub const AF_PACKET: c_int = 17;
++pub const AF_NETLINK: c_int = 16;
++pub const TCP_QUICKACK: c_int = 12;
++pub const IP_TTL: c_int = 4;
++pub const IPV6_V6ONLY: c_int = 27;
++pub const SO_REUSEPORT: c_int = 15;
++pub const SO_BINDTODEVICE: c_int = 25;
++pub const FIONBIO: c_ulong = 0x5421;
++pub const FIOCLEX: c_ulong = 0x5451;
++pub const TIOCSWINSZ: c_int = 21524;
++pub const SIGEV_NONE: c_int = 1;
++pub const SIGEV_SIGNAL: c_int = 0;
++pub const SIGEV_THREAD: c_int = 2;
++pub const ITIMER_REAL: c_int = 0;
++pub const ITIMER_VIRTUAL: c_int = 1;
++pub const ITIMER_PROF: c_int = 2;
++pub const RUSAGE_SELF: c_int = 0;
++pub const RUSAGE_CHILDREN: c_int = -1;
++pub const RLIMIT_CPU: c_int = 0;
++pub const RLIMIT_FSIZE: c_int = 1;
++pub const RLIMIT_DATA: c_int = 2;
++pub const RLIMIT_STACK: c_int = 3;
++pub const RLIMIT_CORE: c_int = 4;
++pub const RLIMIT_RSS: c_int = 5;
++pub const RLIMIT_NPROC: c_int = 6;
++pub const RLIMIT_NOFILE: c_int = 7;
++pub const RLIMIT_MEMLOCK: c_int = 8;
++pub const RLIMIT_AS: c_int = 9;
++pub const RLIM_INFINITY: rlim_t = !0;
++pub const _POSIX2_VERSION: c_int = 200809;
++pub const _POSIX_VERSION: c_int = 200809;
++
++extern "C" {
++    // Present in the sysroot today.
++    pub fn fdatasync(fd: c_int) -> c_int;
++    pub fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
++    // BASE-ADD
++    // BASE-ADD
++    // BASE-ADD
++    // BASE-ADD
++    pub fn recvfrom(
++        socket: c_int,
++        buf: *mut c_void,
++        len: size_t,
++        flags: c_int,
++        address: *mut sockaddr,
++        address_len: *mut socklen_t,
++    ) -> ssize_t;
++    pub fn getnameinfo(
++        sa: *const sockaddr,
++        salen: socklen_t,
++        host: *mut c_char,
++        hostlen: socklen_t,
++        serv: *mut c_char,
++        servlen: socklen_t,
++        flags: c_int,
++    ) -> c_int;
++    pub fn ppoll(
++        fds: *mut crate::pollfd,
++        nfds: nfds_t,
++        timeout: *const timespec,
++        sigmask: *const sigset_t,
++    ) -> c_int;
++    pub fn pthread_create(
++        thread: *mut pthread_t,
++        attr: *const pthread_attr_t,
++        start_routine: extern "C" fn(*mut c_void) -> *mut c_void,
++        arg: *mut c_void,
++    ) -> c_int;
++    pub fn pthread_once(once_control: *mut pthread_once_t, init_routine: extern "C" fn()) -> c_int;
++    pub fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_int;
++    pub fn clock_getres(clk_id: clockid_t, res: *mut timespec) -> c_int;
++    pub fn getentropy(buffer: *mut c_void, length: size_t) -> c_int;
++    pub fn getrandom(buffer: *mut c_void, length: size_t, flags: c_uint) -> ssize_t;
++    pub fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -> c_int;
++    pub fn msync(addr: *mut c_void, len: size_t, flags: c_int) -> c_int;
++    pub fn madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int;
++    // BASE-ADD
++    pub fn clearenv() -> c_int;
++    pub fn gettimeofday(tp: *mut crate::timeval, tz: *mut c_void) -> c_int;
++    pub fn utimensat(
++        dirfd: c_int,
++        path: *const c_char,
++        times: *const timespec,
++        flags: c_int,
++    ) -> c_int;
++    pub fn futimens(fd: c_int, times: *const timespec) -> c_int;
++    pub fn readv(fd: c_int, iov: *const crate::iovec, iovcnt: c_int) -> ssize_t;
++    pub fn writev(fd: c_int, iov: *const crate::iovec, iovcnt: c_int) -> ssize_t;
++    pub fn preadv(fd: c_int, iov: *const crate::iovec, iovcnt: c_int, offset: off_t) -> ssize_t;
++    pub fn pwritev(fd: c_int, iov: *const crate::iovec, iovcnt: c_int, offset: off_t) -> ssize_t;
++    pub fn accept4(
++        socket: c_int,
++        address: *mut sockaddr,
++        address_len: *mut socklen_t,
++        flags: c_int,
++    ) -> c_int;
++    pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
++    pub fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int;
++    pub fn dirfd(dirp: *mut DIR) -> c_int;
++    // BASE-ADD
++    pub fn seekdir(dirp: *mut DIR, loc: c_long);
++    // BASE-ADD
++    pub fn telldir(dirp: *mut DIR) -> c_long;
++    pub fn __errno_location() -> *mut c_int;
++
++    // BASE-ADD: process creation. The base must implement these on
++    // CreateProcess with fd inheritance for the dup2 file actions,
++    // addchdir, and ENOENT returned directly from posix_spawn[p] when the
++    // program does not exist (std relies on that, like tvOS/watchOS).
++    pub fn posix_spawn(
++        pid: *mut pid_t,
++        path: *const c_char,
++        file_actions: *const posix_spawn_file_actions_t,
++        attrp: *const posix_spawnattr_t,
++        argv: *const *mut c_char,
++        envp: *const *mut c_char,
++    ) -> c_int;
++    pub fn posix_spawnp(
++        pid: *mut pid_t,
++        file: *const c_char,
++        file_actions: *const posix_spawn_file_actions_t,
++        attrp: *const posix_spawnattr_t,
++        argv: *const *mut c_char,
++        envp: *const *mut c_char,
++    ) -> c_int;
++    pub fn posix_spawnattr_init(attr: *mut posix_spawnattr_t) -> c_int;
++    pub fn posix_spawnattr_destroy(attr: *mut posix_spawnattr_t) -> c_int;
++    pub fn posix_spawnattr_setflags(attr: *mut posix_spawnattr_t, flags: c_short) -> c_int;
++    pub fn posix_spawnattr_getflags(attr: *const posix_spawnattr_t, flags: *mut c_short) -> c_int;
++    pub fn posix_spawnattr_setpgroup(attr: *mut posix_spawnattr_t, pgroup: pid_t) -> c_int;
++    pub fn posix_spawnattr_setsigdefault(
++        attr: *mut posix_spawnattr_t,
++        sigdefault: *const sigset_t,
++    ) -> c_int;
++    pub fn posix_spawnattr_setsigmask(
++        attr: *mut posix_spawnattr_t,
++        sigmask: *const sigset_t,
++    ) -> c_int;
++    pub fn posix_spawn_file_actions_init(actions: *mut posix_spawn_file_actions_t) -> c_int;
++    pub fn posix_spawn_file_actions_destroy(actions: *mut posix_spawn_file_actions_t) -> c_int;
++    pub fn posix_spawn_file_actions_adddup2(
++        actions: *mut posix_spawn_file_actions_t,
++        fd: c_int,
++        newfd: c_int,
++    ) -> c_int;
++    pub fn posix_spawn_file_actions_addclose(
++        actions: *mut posix_spawn_file_actions_t,
++        fd: c_int,
++    ) -> c_int;
++    pub fn posix_spawn_file_actions_addopen(
++        actions: *mut posix_spawn_file_actions_t,
++        fd: c_int,
++        path: *const c_char,
++        oflag: c_int,
++        mode: mode_t,
++    ) -> c_int;
++    pub fn posix_spawn_file_actions_addchdir_np(
++        actions: *mut posix_spawn_file_actions_t,
++        path: *const c_char,
++    ) -> c_int;
++
++    // BASE-ADD: identity / process / signal surface std and ecosystem
++    // crates expect from a unix-family target. On WinCE these are mostly
++    // fixed-value or Unsupported-returning implementations in the base
++    // (single user, no process groups, no real signals), but the symbols
++    // must exist so linking does not fail.
++    pub fn setgroups(size: size_t, list: *const gid_t) -> c_int;
++    pub fn waitid(
++        idtype: c_int,
++        id: crate::id_t,
++        infop: *mut crate::siginfo_t,
++        options: c_int,
++    ) -> c_int;
++    pub fn pthread_sigmask(how: c_int, set: *const sigset_t, oldset: *mut sigset_t) -> c_int;
++    pub fn sigwait(set: *const sigset_t, sig: *mut c_int) -> c_int;
++    pub fn uname(buf: *mut utsname) -> c_int;
++    pub fn getrlimit(resource: c_int, rlim: *mut crate::rlimit) -> c_int;
++    pub fn setrlimit(resource: c_int, rlim: *const crate::rlimit) -> c_int;
++    pub fn sem_init(sem: *mut sem_t, pshared: c_int, value: c_uint) -> c_int;
++    pub fn sem_destroy(sem: *mut sem_t) -> c_int;
++    pub fn sem_timedwait(sem: *mut sem_t, abs_timeout: *const timespec) -> c_int;
++    pub fn sem_getvalue(sem: *mut sem_t, sval: *mut c_int) -> c_int;
++    pub fn clock_nanosleep(
++        clockid: clockid_t,
++        flags: c_int,
++        request: *const timespec,
++        remain: *mut timespec,
++    ) -> c_int;
++    pub fn gettid() -> pid_t;
++    pub fn sched_getaffinity(pid: pid_t, cpusetsize: size_t, mask: *mut cpu_set_t) -> c_int;
++    pub fn sched_setaffinity(pid: pid_t, cpusetsize: size_t, mask: *const cpu_set_t) -> c_int;
++    pub fn getpwuid_r(
++        uid: uid_t,
++        pwd: *mut passwd,
++        buf: *mut c_char,
++        buflen: size_t,
++        result: *mut *mut passwd,
++    ) -> c_int;
++    pub fn getpwnam_r(
++        name: *const c_char,
++        pwd: *mut passwd,
++        buf: *mut c_char,
++        buflen: size_t,
++        result: *mut *mut passwd,
++    ) -> c_int;
++    pub fn getgrgid_r(
++        gid: gid_t,
++        grp: *mut crate::group,
++        buf: *mut c_char,
++        buflen: size_t,
++        result: *mut *mut crate::group,
++    ) -> c_int;
++    pub fn scandir(
++        dirp: *const c_char,
++        namelist: *mut *mut *mut dirent,
++        filter: Option<extern "C" fn(*const dirent) -> c_int>,
++        compar: Option<extern "C" fn(*const *const dirent, *const *const dirent) -> c_int>,
++    ) -> c_int;
++    pub fn alphasort(a: *const *const dirent, b: *const *const dirent) -> c_int;
++    pub fn memalign(alignment: size_t, size: size_t) -> *mut c_void;
++    pub fn valloc(size: size_t) -> *mut c_void;
++    pub fn arc4random_buf(buf: *mut c_void, nbytes: size_t);
++    pub fn arc4random() -> u32;
++    pub fn settimeofday(tv: *const crate::timeval, tz: *const c_void) -> c_int;
++    pub fn clock_settime(clk_id: clockid_t, tp: *const timespec) -> c_int;
++}
++
++extern "C" {
++    pub static environ: *mut *mut c_char;
++}
++
++pub const EXIT_SUCCESS: c_int = 0;
++pub const EXIT_FAILURE: c_int = 1;
++pub const ETXTBSY: c_int = 26;
++pub const IP_MULTICAST_IF: c_int = 9;
++pub const IP_MULTICAST_TTL: c_int = 10;
++pub const IP_MULTICAST_LOOP: c_int = 11;
++pub const IP_ADD_MEMBERSHIP: c_int = 12;
++pub const IP_DROP_MEMBERSHIP: c_int = 13;
++pub const IPV6_MULTICAST_IF: c_int = 9;
++pub const IPV6_MULTICAST_HOPS: c_int = 10;
++pub const IPV6_MULTICAST_LOOP: c_int = 11;
++pub const IPV6_ADD_MEMBERSHIP: c_int = 12;
++pub const IPV6_DROP_MEMBERSHIP: c_int = 13;
++pub const IPV6_JOIN_GROUP: c_int = 12;
++pub const IPV6_LEAVE_GROUP: c_int = 13;
++
++s! {
++    pub struct ip_mreq {
++        pub imr_multiaddr: in_addr,
++        pub imr_interface: in_addr,
++    }
++    pub struct ip_mreqn {
++        pub imr_multiaddr: in_addr,
++        pub imr_address: in_addr,
++        pub imr_ifindex: c_int,
++    }
++}
++
++// wait status decoding (the base waitpid returns a POSIX-encoded status;
++// this encoding is the contract recorded for the base implementation)
++pub fn WIFEXITED(status: c_int) -> bool {
++    status & 0x7f == 0
++}
++pub fn WEXITSTATUS(status: c_int) -> c_int {
++    (status & 0xff00) >> 8
++}
++pub fn WIFSIGNALED(status: c_int) -> bool {
++    (status & 0x7f) != 0 && (status & 0x7f) != 0x7f
++}
++pub fn WTERMSIG(status: c_int) -> c_int {
++    status & 0x7f
++}
++pub fn WCOREDUMP(status: c_int) -> bool {
++    status & 0x80 != 0
++}
++pub fn WIFSTOPPED(status: c_int) -> bool {
++    status & 0xff == 0x7f
++}
++pub fn WSTOPSIG(status: c_int) -> c_int {
++    (status & 0xff00) >> 8
++}
++pub fn WIFCONTINUED(status: c_int) -> bool {
++    status == 0xffff
++}
++
++extern "C" {
++    // Present in the sysroot; not declared by the common unix module for
++    // an unknown target_os.
++    pub fn bind(socket: c_int, address: *const sockaddr, address_len: socklen_t) -> c_int;
++    pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
++    pub fn pthread_condattr_setclock(attr: *mut pthread_condattr_t, clock_id: clockid_t) -> c_int;
++    pub fn pthread_setname_np(thread: pthread_t, name: *const c_char) -> c_int;
++    pub fn pthread_getname_np(thread: pthread_t, name: *mut c_char, len: size_t) -> c_int;
++    // BASE-ADD
++    pub fn getexecname() -> *const c_char;
++}

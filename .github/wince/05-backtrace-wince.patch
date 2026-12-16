@@ -1,0 +1,21 @@
+diff --git a/src/symbolize/gimli.rs b/src/symbolize/gimli.rs
+index cbc0b76..58117db 100644
+--- a/src/symbolize/gimli.rs
++++ b/src/symbolize/gimli.rs
+@@ -44,6 +44,7 @@ cfg_if::cfg_if! {
+         target_os = "illumos",
+         target_os = "aix",
+         target_os = "cygwin",
++        target_os = "wince",
+     ))] {
+         #[path = "gimli/mmap_unix.rs"]
+         mod mmap;
+@@ -196,7 +197,7 @@ fn mmap(path: &Path) -> Option<Mmap> {
+ }
+ 
+ cfg_if::cfg_if! {
+-    if #[cfg(any(windows, target_os = "cygwin"))] {
++    if #[cfg(any(windows, target_os = "cygwin", target_os = "wince"))] {
+         mod coff;
+         use self::coff::{handle_split_dwarf, Object};
+     } else if #[cfg(any(target_vendor = "apple"))] {
