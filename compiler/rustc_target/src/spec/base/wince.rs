@@ -74,6 +74,12 @@ pub(crate) fn opts() -> TargetOptions {
         has_thread_local: true,
         // crt0 provides argc/argv (UTF-8 converted) to main.
         main_needs_argc_argv: true,
+        // The bundled clang driver supplies the default libraries
+        // (crt0/libc/libm/libunwind/builtins and the coredll/ws2
+        // import libs) for this target; -nodefaultlibs would strip
+        // mainCRTStartup and the EHABI unwind helpers from every
+        // link, including no_std ones.
+        no_default_libraries: false,
         ..Default::default()
     }
 }
