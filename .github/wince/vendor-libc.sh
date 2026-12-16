@@ -33,6 +33,13 @@ rm -rf .git
 # Place it where library/Cargo.toml expects it. The crate tarball's
 # checksum file is not wanted in-tree.
 rm -f .cargo-checksum.json
+# Host std build compiles this libc for x86_64 too, where 0.2.189
+# trips the repeated_reprs lint and bootstrap denies warnings.
+python3 - <<'PYEOF'
+import pathlib
+f = pathlib.Path("src/lib.rs")
+f.write_text("#![allow(repeated_reprs)]\n" + f.read_text())
+PYEOF
 rm -rf "$RUST_DIR/library/libc"
 mkdir -p "$RUST_DIR/library/libc"
 cp -R . "$RUST_DIR/library/libc/"
