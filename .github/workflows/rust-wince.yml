@@ -399,7 +399,7 @@ jobs:
           "$STAGE1/bin/cargo" --version
           ldd "$STAGE1/bin/cargo"
           # Bundled OpenSSL must be the one resolved (see build step).
-          ldd "$STAGE1/bin/cargo" | grep 'libssl' | grep -q 'stage1/lib'
+          ldd "$STAGE1/bin/cargo" | grep 'libssl' | grep -q 'bin/../lib/libssl'
           cat > /tmp/hello_core.rs <<'EOF'
           #![no_std]
           #![no_main]
