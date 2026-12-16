@@ -55,6 +55,10 @@ pub(crate) fn opts() -> TargetOptions {
         // default; ordinal exports are specified with a .def file
         // passed via -C link-arg, same as C.
         dynamic_linking: true,
+        // cdylib (C ABI DLL) only; no rust dylib. Without this the
+        // std build warns "dropping unsupported crate type dylib"
+        // and bootstrap denies warnings.
+        only_cdylib: true,
         executables: true,
         dll_prefix: "".into(),
         dll_suffix: ".dll".into(),

@@ -7,6 +7,7 @@ use libc::{c_int, pid_t};
     target_os = "l4re",
     target_os = "tvos",
     target_os = "watchos",
+    target_os = "wince",
 )))]
 use libc::{gid_t, uid_t};
 
