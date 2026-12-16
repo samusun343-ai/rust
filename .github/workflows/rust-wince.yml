@@ -1,0 +1,468 @@
+# Rust for WinCE (armv5te-unknown-wince).
+#
+# Full-support goal (not minimal/no_std-only): complete core/alloc, full
+# std (io/fs/thread/sync/net/time/process/env/args/rand; Unsupported only
+# where the OS has no such facility), panic=unwind via EHABI shared with
+# C++ exceptions (catch_unwind), emutls TLS, lock-based __atomic_*
+# atomics (Arc etc. usable), `cargo build` in one step, and DLL
+# generation (cdylib, ordinal exports). Steps below are shaped for that
+# end state; pieces that have not landed yet (std PAL, unwind wiring,
+# cdylib) fail at their own step until they do.
+#
+# Shape (CeGCC style): build a custom stage1 rustc+cargo against our LLVM
+# fork as an external LLVM (bootstrap.toml llvm-config, ARM;X86 so the
+# resulting rustc can also codegen for the x86_64 host: build scripts,
+# proc-macros, host std), plus core/alloc/std for armv5te-unknown-wince,
+# and package them with the LLVM toolchain (clang/LLD/sysroot) as one
+# artifact. The generated SDK (include/def from a user's own emmc) is
+# never bundled here.
+#
+# LLVM acquisition: try the wince-toolchain artifact from
+# samusun343-ai/llvm-project (branch wince-test) first. Cross-repo
+# artifact download needs a token with actions:read on that repo; the
+# rust fork's GITHUB_TOKEN does not cover another repo, so this succeeds
+# only if secret WINCE_LLVM_TOKEN is set. On any failure (no token, no
+# suitable run, artifact without llvm-config / X86 backend), fall back to
+# a public checkout of llvm-project wince-test and build LLVM
+# (ARM;X86, clang/lld/llvm-config + component libraries) and the sysroot
+# inputs (compiler-rt builtins, LLVM libc/libm, crt, libunwind,
+# libc++abi/libc++) from source, reusing that repo's own wince.yml build
+# steps so the two do not drift.
+#
+# Trigger is workflow_dispatch only; the coordinator starts this after
+# the LLVM CI run it depends on has finished. NOTE: GitHub only
+# discovers workflow_dispatch workflows that also exist on the default
+# branch, so this file is mirrored on `main` (workflow file only) and
+# dispatched with ref=wince; keep the two copies identical.
+
+name: Rust WinCE
+on:
+  workflow_dispatch:
+    inputs:
+      llvm_run_id:
+        description: "llvm-project CI run id for wince-toolchain artifact (empty = latest successful wince-test run)"
+        required: false
+        default: ""
+      force_llvm_source_build:
+        description: "Skip artifact download and build LLVM+sysroot from llvm-project wince-test source"
+        type: boolean
+        required: false
+        default: false
+      build_wince_std:
+        description: "Build full std for armv5te-unknown-wince and run the cargo smoke (needs the std PAL; disable only for a core/alloc-only diagnostic run)"
+        type: boolean
+        required: false
+        default: true
+concurrency:
+  group: rust-wince-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  HOST: x86_64-unknown-linux-gnu
+  WINCE_TARGET: armv5te-unknown-wince
+  LLVM_REPO: samusun343-ai/llvm-project
+  LLVM_BRANCH: wince-test
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      # No submodules here: src/llvm-project must NOT be fetched (external
+      # LLVM instead). Needed submodules are initialised explicitly below.
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake pkg-config libssl-dev \
+            python3 python3-yaml ccache mold
+          python3 --version; gcc --version | head -1; df -h .
+
+      # --- LLVM acquisition, path 1: CI artifact (may fail w/o token) ---
+      - name: Try download LLVM toolchain artifact
+        id: llvm-artifact
+        if: ${{ !inputs.force_llvm_source_build }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.WINCE_LLVM_TOKEN || github.token }}
+          LLVM_RUN_ID: ${{ inputs.llvm_run_id }}
+        run: |
+          set -eux
+          if [ -z "$LLVM_RUN_ID" ]; then
+            LLVM_RUN_ID=$(gh api "repos/$LLVM_REPO/actions/runs?branch=$LLVM_BRANCH&status=success&per_page=1" \
+              --jq '.workflow_runs[0].id')
+          fi
+          test -n "$LLVM_RUN_ID" && test "$LLVM_RUN_ID" != "null"
+          echo "llvm run: $LLVM_RUN_ID" | tee llvm-run.txt
+          gh run download "$LLVM_RUN_ID" --repo "$LLVM_REPO" \
+            --name wince-toolchain --dir llvm-artifact
+          mkdir -p llvm-toolchain
+          tar -xzf llvm-artifact/wince-toolchain.tar.gz -C llvm-toolchain
+          ls llvm-toolchain/toolchain
+          # Reject artifacts that predate the ARM;X86 + llvm-config
+          # packaging; the source-build fallback handles those instead.
+          CFG="$PWD/llvm-toolchain/toolchain/bin/llvm-config"
+          test -x "$CFG"
+          "$CFG" --targets-built | grep -qw ARM
+          "$CFG" --targets-built | grep -qw X86
+          "$CFG" --libs > /dev/null
+
+      # --- LLVM acquisition, path 2: build from source (fallback) ---
+      - name: Checkout llvm-project (fallback source build)
+        if: ${{ inputs.force_llvm_source_build || steps.llvm-artifact.outcome != 'success' }}
+        uses: actions/checkout@v4
+        with:
+          repository: samusun343-ai/llvm-project
+          ref: wince-test
+          path: llvm-src
+          sparse-checkout: |
+            llvm
+            clang
+            lld
+            compiler-rt
+            cmake
+            libc
+            libunwind
+            libcxx
+            libcxxabi
+            runtimes
+            third-party
+            wince-smoke
+            wince-sysroot
+            .github
+
+      - name: Build LLVM + sysroot inputs from source (fallback)
+        if: ${{ inputs.force_llvm_source_build || steps.llvm-artifact.outcome != 'success' }}
+        env:
+          # The llvm repo's wince.yml steps address the tree through
+          # $GITHUB_WORKSPACE; point it at the checkout.
+          GITHUB_WORKSPACE: ${{ github.workspace }}/llvm-src
+          CCACHE_DIR: ${{ github.workspace }}/.ccache-llvm
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPRESS: "true"
+          CCACHE_SLOPPINESS: time_macros
+        run: |
+          set -eux
+          echo "llvm source build (fallback)" | tee llvm-run.txt
+          # Extract the build steps we need from the llvm repo's own
+          # workflow, in order, so flags do not drift between repos.
+          # Only the sysroot-assembly inputs are built (ARM flavour);
+          # smoke/OSS/MSVC/Thumb steps of that workflow are skipped.
+          python3 - <<'PYEOF'
+          import yaml, pathlib, sys
+          wf = yaml.safe_load(pathlib.Path(
+              "llvm-src/.github/workflows/wince.yml").read_text())
+          steps = {s.get("name"): s for s in wf["jobs"]["build"]["steps"]}
+          wanted = [
+              "Configure",
+              "Build clang + lld",
+              "Build compiler-rt builtins (armv5te-unknown-wince)",
+              "Build LLVM libc archives (WinCE)",
+              "Build crt0 (compile check)",
+              "Build libunwind (armv5te-unknown-wince, EHABI baremetal)",
+              "Build libc++ + libc++abi (armv5te-unknown-wince)",
+          ]
+          out = ["set -eux"]
+          for name in wanted:
+              if name not in steps or "run" not in steps[name]:
+                  sys.exit(f"step not found in llvm wince.yml: {name}")
+              script = steps[name]["run"]
+              # Older wince.yml built ARM only and no llvm-config /
+              # component libraries; rustc needs ARM;X86 + llvm-config.
+              # Both replacements are no-ops once the llvm workflow has
+              # them.
+              script = script.replace(
+                  '-DLLVM_TARGETS_TO_BUILD="ARM"',
+                  '-DLLVM_TARGETS_TO_BUILD="ARM;X86"')
+              script = script.replace(
+                  "llvm-objcopy -j",
+                  "llvm-objcopy llvm-config llvm-libraries -j")
+              out.append(f"echo '=== llvm step: {name}'")
+              out.append(script)
+          pathlib.Path("llvm-build-steps.sh").write_text("\n".join(out) + "\n")
+          print("extracted", len(wanted), "steps")
+          PYEOF
+          cd llvm-src
+          bash ../llvm-build-steps.sh
+
+      - name: Package LLVM toolchain + sysroot (fallback)
+        if: ${{ inputs.force_llvm_source_build || steps.llvm-artifact.outcome != 'success' }}
+        env:
+          GITHUB_WORKSPACE: ${{ github.workspace }}/llvm-src
+        run: |
+          set -eux
+          cd llvm-src
+          TC="$GITHUB_WORKSPACE/../llvm-toolchain/toolchain"
+          mkdir -p "$TC/bin" "$TC/lib" "$TC/include"
+          for b in clang clang++ lld ld.lld llvm-dlltool llvm-ar llvm-ranlib \
+                   llvm-nm llvm-readobj llvm-objdump llvm-objcopy \
+                   llvm-strip llvm-lib llvm-config; do
+            [ -e "build/bin/$b" ] && cp -L "build/bin/$b" "$TC/bin/" || true
+          done
+          cp -r build/lib/clang "$TC/lib/" 2>/dev/null || true
+          # Development files for the external-LLVM rustc build: merged
+          # source + generated headers and static component libraries.
+          # llvm-config is relocatable: outside the build tree it reports
+          # prefix/libdir/includedir relative to its own location.
+          cp -r llvm/include/llvm llvm/include/llvm-c "$TC/include/"
+          cp -r build/include/. "$TC/include/"
+          cp build/lib/libLLVM*.a "$TC/lib/"
+          # Assemble the WinCE sysroot (ARM flavour) exactly as the llvm
+          # workflow's packaging does.
+          OUT="$TC/armv5te-unknown-wince" \
+          LLVM_LIBC_A="$GITHUB_WORKSPACE/build-llvm-libc/libc/lib/libc.a" \
+          LLVM_LIBM_A="$GITHUB_WORKSPACE/build-llvm-libc/libc/lib/libm.a" \
+          LLVM_LIBC_INC="$GITHUB_WORKSPACE/build-llvm-libc/libc/include" \
+          BUILTINS="$(head -1 builtins-archive.txt)" \
+          LIBUNWIND="$(head -1 libunwind-archive.txt)" \
+          LIBCXXABI="$(head -1 libcxxabi-archive.txt)" \
+          LIBCXX="$(head -1 libcxx-archive.txt)" \
+            sh wince-sysroot/package-sysroot.sh
+          ls "$TC" "$TC/armv5te-unknown-wince"
+
+      - name: Verify external LLVM (llvm-config)
+        run: |
+          set -eux
+          LLVM_CONFIG="$PWD/llvm-toolchain/toolchain/bin/llvm-config"
+          "$LLVM_CONFIG" --version
+          "$LLVM_CONFIG" --targets-built
+          # Both backends are required: ARM (WinCE) and X86 (host codegen).
+          "$LLVM_CONFIG" --targets-built | grep -qw ARM
+          "$LLVM_CONFIG" --targets-built | grep -qw X86
+          test -d "$("$LLVM_CONFIG" --libdir)"
+          test -f "$("$LLVM_CONFIG" --includedir)/llvm/Config/llvm-config.h"
+          # Fails if any component archive is missing.
+          "$LLVM_CONFIG" --libs > /dev/null
+          "$LLVM_CONFIG" --cxxflags
+          "$LLVM_CONFIG" --ldflags
+          ls llvm-toolchain/toolchain/armv5te-unknown-wince || \
+            echo "WARNING: no assembled sysroot in toolchain (exe link smoke will be skipped)"
+          # The LLVM artifact does not ship llvm-ranlib; llvm-ar is a
+          # multicall binary and acts as ranlib under that name
+          # (verified locally against the artifact llvm-ar).
+          if [ ! -e llvm-toolchain/toolchain/bin/llvm-ranlib ]; then
+            ln -s llvm-ar llvm-toolchain/toolchain/bin/llvm-ranlib
+          fi
+          llvm-toolchain/toolchain/bin/llvm-ranlib --version | head -2
+
+      - name: Check WinCE target definition is on branch
+        run: |
+          set -eux
+          test -f compiler/rustc_target/src/spec/targets/armv5te_unknown_wince.rs
+          grep -rn "armv5te-unknown-wince" compiler/rustc_target/src/spec/mod.rs
+
+      - name: Init submodules (excluding src/llvm-project and unneeded)
+        # src/llvm-project must stay unfetched (external LLVM). Docs, gcc
+        # codegen, enzyme and rustc-perf are not needed for this build.
+        # UNVERIFIED pruning; restore any that bootstrap turns out to need.
+        run: |
+          set -eux
+          git config -f .gitmodules --get-regexp path | awk '{print $2}' \
+            | grep -v '^src/llvm-project$' \
+            | grep -v '^src/doc/' \
+            | grep -v '^src/gcc$' \
+            | grep -v '^src/tools/enzyme$' \
+            | grep -v '^src/tools/rustc-perf$' > submodules.txt
+          cat submodules.txt
+          git submodule update --init --depth 1 -- $(cat submodules.txt)
+
+      - name: Provide compiler-rt sources for compiler_builtins
+        # compiler_builtins' "c" feature compiles compiler-rt C/asm
+        # sources and expects them under src/llvm-project/compiler-rt
+        # (RUST_COMPILER_RT_ROOT). With external LLVM that submodule is
+        # absent, so check out just compiler-rt from our LLVM fork
+        # (public, shallow+sparse) and link it into place. The version
+        # then matches the LLVM the toolchain was built from.
+        run: |
+          set -eux
+          if [ -d llvm-src/compiler-rt ]; then
+            RT="$PWD/llvm-src/compiler-rt"
+          else
+            git clone --depth 1 --branch "$LLVM_BRANCH" \
+              --filter=blob:none --sparse \
+              "https://github.com/$LLVM_REPO.git" llvm-rt-src
+            git -C llvm-rt-src sparse-checkout set compiler-rt
+            RT="$PWD/llvm-rt-src/compiler-rt"
+          fi
+          mkdir -p src/llvm-project
+          ln -sfn "$RT" src/llvm-project/compiler-rt
+          ls src/llvm-project/compiler-rt/lib/builtins | head
+          echo "RUST_COMPILER_RT_ROOT=$RT" >> "$GITHUB_ENV"
+
+      - name: Generate bootstrap.toml
+        run: |
+          set -eux
+          TOOLCHAIN="$PWD/llvm-toolchain/toolchain"
+          cat > bootstrap.toml <<EOF
+          profile = "compiler"
+          change-id = "ignore"
+
+          [build]
+          build = "$HOST"
+          host = ["$HOST"]
+          target = ["$HOST", "$WINCE_TARGET"]
+          docs = false
+          extended = true
+          tools = ["cargo"]
+          submodules = false
+
+          [llvm]
+          download-ci-llvm = false
+          link-shared = false
+
+          [rust]
+          codegen-tests = false
+          llvm-tools = false
+
+          [target.$HOST]
+          llvm-config = "$TOOLCHAIN/bin/llvm-config"
+          llvm-has-rust-patches = false
+
+          [target.$WINCE_TARGET]
+          cc = "$TOOLCHAIN/bin/clang"
+          cxx = "$TOOLCHAIN/bin/clang++"
+          ar = "$TOOLCHAIN/bin/llvm-ar"
+          ranlib = "$TOOLCHAIN/bin/llvm-ranlib"
+          linker = "$TOOLCHAIN/bin/clang"
+          EOF
+          cat bootstrap.toml
+
+      # Cache bootstrap downloads (stage0) and cargo registry between runs.
+      - name: Restore cargo/bootstrap cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/cache
+            ~/.cargo/registry
+          key: rust-wince-cache-${{ github.sha }}
+          restore-keys: |
+            rust-wince-cache-
+
+      - name: Build stage1 rustc + cargo (host) and core/alloc (WinCE)
+        run: |
+          set -eux
+          python3 x.py build --stage 1 compiler/rustc src/tools/cargo \
+            --target "$HOST"
+          python3 x.py build --stage 1 library/core library/alloc \
+            --target "$WINCE_TARGET"
+
+      - name: Smoke test stage1 rustc (target list, no_std rlib)
+        run: |
+          set -eux
+          STAGE1="build/$HOST/stage1"
+          "$STAGE1/bin/rustc" --version --verbose
+          "$STAGE1/bin/rustc" --print target-list | grep -x "$WINCE_TARGET"
+          "$STAGE1/bin/cargo" --version
+          cat > /tmp/hello_core.rs <<'EOF'
+          #![no_std]
+          #![no_main]
+          use core::panic::PanicInfo;
+          #[panic_handler]
+          fn panic(_: &PanicInfo) -> ! { loop {} }
+          #[no_mangle]
+          pub extern "C" fn main() -> i32 { 42 }
+          EOF
+          "$STAGE1/bin/rustc" --target "$WINCE_TARGET" \
+            --crate-type lib /tmp/hello_core.rs -o /tmp/hello_core.rlib
+          ls -lh /tmp/hello_core.rlib
+
+      - name: Smoke test no_std exe link via bundled clang driver
+        # Link goes through the bundled clang driver (LLD + WinCE sysroot
+        # defaults, incl. the coredll import lib assembled into the
+        # sysroot). Fatal step: the equivalent C link through the same
+        # artifact clang+sysroot was verified locally (Machine THUMB,
+        # Subsystem WINDOWS_CE_GUI); -fuse-ld=lld is explicit because
+        # the driver otherwise picks the system GNU ld.
+        run: |
+          set -eux
+          STAGE1="build/$HOST/stage1"
+          TOOLCHAIN="$PWD/llvm-toolchain/toolchain"
+          test -d "$TOOLCHAIN/armv5te-unknown-wince"
+          "$STAGE1/bin/rustc" --target "$WINCE_TARGET" \
+            -C linker="$TOOLCHAIN/bin/clang" \
+            -C link-arg="-fuse-ld=lld" \
+            -C link-arg="--sysroot=$TOOLCHAIN/armv5te-unknown-wince" \
+            /tmp/hello_core.rs -o /tmp/hello_core.exe
+          ls -lh /tmp/hello_core.exe
+          "$TOOLCHAIN/bin/llvm-readobj" --file-headers /tmp/hello_core.exe
+          "$TOOLCHAIN/bin/llvm-readobj" --coff-imports /tmp/hello_core.exe | head -n 60
+
+      # Full std is the goal: this step is a required part of the build,
+      # not an optional extra. It passes once the std PAL + libc crate
+      # definitions land (and target metadata std flips to true); until
+      # then it fails here, unambiguously. build_wince_std=false is only
+      # for core/alloc-only diagnostic runs.
+      - name: Build full std for WinCE target
+        if: ${{ inputs.build_wince_std }}
+        run: |
+          set -eux
+          python3 x.py build --stage 1 library/std --target "$WINCE_TARGET"
+
+      - name: Smoke test cargo build for WinCE target
+        # `cargo build --target armv5te-unknown-wince` in one step, using
+        # the stage1 cargo+rustc and the bundled clang driver as linker.
+        if: ${{ inputs.build_wince_std }}
+        run: |
+          set -eux
+          STAGE1="$PWD/build/$HOST/stage1"
+          TOOLCHAIN="$PWD/llvm-toolchain/toolchain"
+          mkdir -p /tmp/hello-cargo/src /tmp/hello-cargo/.cargo
+          cat > /tmp/hello-cargo/Cargo.toml <<'EOF'
+          [package]
+          name = "hello-cargo"
+          version = "0.1.0"
+          edition = "2021"
+          EOF
+          cat > /tmp/hello-cargo/src/main.rs <<'EOF'
+          fn main() {
+              let v: Vec<i32> = (0..10).collect();
+              println!("hello wince {}", v.iter().sum::<i32>());
+          }
+          EOF
+          cat > /tmp/hello-cargo/.cargo/config.toml <<EOF
+          [target.$WINCE_TARGET]
+          linker = "$TOOLCHAIN/bin/clang"
+          rustflags = ["-C", "link-arg=-fuse-ld=lld", "-C", "link-arg=--sysroot=$TOOLCHAIN/armv5te-unknown-wince"]
+          EOF
+          cd /tmp/hello-cargo
+          PATH="$STAGE1/bin:$TOOLCHAIN/bin:$PATH" \
+            "$STAGE1/bin/cargo" build --target "$WINCE_TARGET" -v
+          ls -lh "target/$WINCE_TARGET/debug/hello-cargo.exe"
+          "$TOOLCHAIN/bin/llvm-readobj" --file-headers \
+            "target/$WINCE_TARGET/debug/hello-cargo.exe"
+
+      - name: Save cargo/bootstrap cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/cache
+            ~/.cargo/registry
+          key: rust-wince-cache-${{ github.sha }}
+
+      - name: Package toolchain bundle
+        if: always()
+        # Draft layout only; final CeGCC-style layout (merged sysroot,
+        # cargo config for the WinCE target, SDK integration point) is a
+        # separate design step. Generated SDK files are never included.
+        run: |
+          set -eux
+          STAGE1="build/$HOST/stage1"
+          mkdir -p bundle
+          # Move (not copy) to avoid doubling disk use; no later step
+          # needs these trees in place.
+          if [ -d "$STAGE1" ]; then mv "$STAGE1" bundle/rust-stage1; fi
+          if [ -d llvm-toolchain/toolchain ]; then
+            mv llvm-toolchain/toolchain bundle/llvm-toolchain
+          fi
+          cp bootstrap.toml llvm-run.txt bundle/ || true
+          tar -I 'gzip -1' -cf rust-wince-toolchain.tar.gz bundle
+          ls -lh rust-wince-toolchain.tar.gz
+          df -h .
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-wince-toolchain
+          path: rust-wince-toolchain.tar.gz
