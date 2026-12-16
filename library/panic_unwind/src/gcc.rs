@@ -61,7 +61,7 @@ static CANARY: u8 = 0;
 // semantics.  The symbol is always defined by the WinCE crt
 // (crt0.c / crt0_dll.c), which every std link includes.
 #[cfg(target_os = "wince")]
-fn canary() -> *const u8 {
+fn canary_token() -> *const u8 {
     unsafe extern "C" {
         fn __wince_rust_canary() -> *const u8;
     }
@@ -70,7 +70,7 @@ fn canary() -> *const u8 {
 }
 
 #[cfg(not(target_os = "wince"))]
-fn canary() -> *const u8 {
+fn canary_token() -> *const u8 {
     &CANARY
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn panic(data: &mut dyn PanicPayload) -> u32 {
             exception_cleanup: Some(exception_cleanup),
             private: [core::ptr::null(); _],
         },
-        canary: canary(),
+        canary: canary_token(),
         cause: data.take_box(),
     });
     let exception_param = Box::into_raw(exception) as *mut uw::_Unwind_Exception;
@@ -119,7 +119,7 @@ pub(crate) unsafe fn cleanup(ptr: *mut u8) -> Box<dyn Any + Send> {
         // Just access the canary field, avoid accessing the entire `Exception` as
         // it can be a foreign Rust exception.
         let canary = (&raw const (*exception).canary).read();
-        if !ptr::eq(canary, canary()) {
+        if !ptr::eq(canary, canary_token()) {
             // A foreign Rust exception, treat it slightly differently from other
             // foreign exceptions, because call into `_Unwind_DeleteException` will
             // call into `__rust_drop_panic` which produces a confusing
