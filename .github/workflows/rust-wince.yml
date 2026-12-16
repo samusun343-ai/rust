@@ -453,11 +453,13 @@ jobs:
         if: ${{ inputs.build_wince_std }}
         run: |
           set -eux
-          python3 x.py build --stage 1 library/std --target "$WINCE_TARGET"
-          # Host std too: cargo build scripts and proc-macros are host
-          # binaries and need std in the stage1 sysroot (measured
-          # locally: E0463 can't find crate for std, host target).
-          python3 x.py build --stage 1 library/std library/proc_macro --target "$HOST"
+          # One library build for both targets in bootstrap.toml
+          # (host + WinCE): each separate x.py library invocation
+          # recreates the stage1 sysroot and drops the other
+          # target's std (measured runs 49728644778/49731163519).
+          # Host std+proc_macro are needed for cargo build scripts
+          # and proc-macros in the bundle.
+          python3 x.py build --stage 1 library
 
       - name: Smoke test cargo build for WinCE target
         # `cargo build --target armv5te-unknown-wince` in one step, using
