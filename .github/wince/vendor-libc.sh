@@ -9,6 +9,8 @@
 set -eu
 
 RUST_DIR=${1:?usage: vendor-libc.sh <rust-checkout-dir> [libc-version]}
+# Absolutize before cd-ing into the work dir ("." broke the final cp).
+RUST_DIR=$(CDPATH= cd -- "$RUST_DIR" && pwd)
 LIBC_VER=${2:-0.2.189}
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PATCH="$SCRIPT_DIR/02-libc-crate-wince.patch"
