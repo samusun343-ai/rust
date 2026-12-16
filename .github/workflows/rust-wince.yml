@@ -68,12 +68,12 @@ env:
   BOOTSTRAP_SKIP_TARGET_SANITY: "1"
 jobs:
   build:
-    # ubuntu-22.04 (OpenSSL 3.0, glibc 2.35), not ubuntu-latest: the
-    # stage1 cargo links the runner's libssl, and a cargo built on
-    # 24.04 requires OPENSSL_3.2.0 symbols, so it does not start on
-    # older hosts (measured: OpenSSL 3.0.13 VM). Building on 22.04
-    # keeps the bundle runnable on 22.04-and-newer hosts.
-    runs-on: ubuntu-22.04
+    # ubuntu-latest: the LLVM artifact's clang/llvm-config are built
+    # there and do not run on older runners (glibc/libstdc++), which
+    # silently forced the LLVM source-build fallback (measured
+    # 2026-12-16). Cargo portability is handled by static OpenSSL
+    # below instead of an older runner.
+    runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
       # No submodules here: src/llvm-project must NOT be fetched (external
@@ -363,6 +363,12 @@ jobs:
             rust-wince-cache-
 
       - name: Build stage1 rustc + cargo (host) and core/alloc (WinCE)
+        env:
+          # Static OpenSSL for cargo: a dynamically linked cargo built
+          # on ubuntu-latest requires OPENSSL_3.2.0 symbols and does
+          # not start on hosts with OpenSSL 3.0 (measured). Static
+          # linking removes the libssl/libcrypto runtime dependency.
+          OPENSSL_STATIC: "1"
         run: |
           set -eux
           python3 x.py build --stage 1 compiler/rustc src/tools/cargo \
@@ -385,6 +391,10 @@ jobs:
           "$STAGE1/bin/rustc" --version --verbose
           "$STAGE1/bin/rustc" --print target-list | grep -x "$WINCE_TARGET"
           "$STAGE1/bin/cargo" --version
+          ldd "$STAGE1/bin/cargo"
+          if ldd "$STAGE1/bin/cargo" | grep -q 'libssl\|libcrypto'; then
+            echo "cargo still dynamically links OpenSSL (portability)"; exit 1
+          fi
           cat > /tmp/hello_core.rs <<'EOF'
           #![no_std]
           #![no_main]
