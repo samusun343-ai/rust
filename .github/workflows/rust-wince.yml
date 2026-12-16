@@ -61,6 +61,11 @@ env:
   WINCE_TARGET: armv5te-unknown-wince
   LLVM_REPO: samusun343-ai/llvm-project
   LLVM_BRANCH: wince-test
+  # armv5te-unknown-wince does not exist in the stage0 rustc, so
+  # bootstrap's target sanity check (against stage0's target list)
+  # rejects it; this is bootstrap's own documented bypass for new
+  # targets. The stage1 rustc built here does know the target.
+  BOOTSTRAP_SKIP_TARGET_SANITY: "1"
 jobs:
   build:
     runs-on: ubuntu-latest
