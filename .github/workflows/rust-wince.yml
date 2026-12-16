@@ -85,7 +85,7 @@ jobs:
       - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build cmake pkg-config libssl-dev \
+          sudo apt-get install -y ninja-build cmake pkg-config libssl-dev patchelf \
             python3 python3-yaml ccache mold
           python3 --version; gcc --version | head -1; df -h .
 
@@ -363,12 +363,6 @@ jobs:
             rust-wince-cache-
 
       - name: Build stage1 rustc + cargo (host) and core/alloc (WinCE)
-        env:
-          # Static OpenSSL for cargo: a dynamically linked cargo built
-          # on ubuntu-latest requires OPENSSL_3.2.0 symbols and does
-          # not start on hosts with OpenSSL 3.0 (measured). Static
-          # linking removes the libssl/libcrypto runtime dependency.
-          OPENSSL_STATIC: "1"
         run: |
           set -eux
           python3 x.py build --stage 1 compiler/rustc src/tools/cargo \
@@ -381,6 +375,18 @@ jobs:
           ls "build/$HOST/stage1-tools-bin"
           cp "build/$HOST/stage1-tools-bin/cargo" \
             "build/$HOST/stage1/bin/cargo"
+          # Cargo portability: cargo links the runner's OpenSSL
+          # (OPENSSL_3.2.0+ symbols) and does not start on hosts with
+          # OpenSSL 3.0 (measured); OPENSSL_STATIC=1 was not honoured
+          # through bootstrap (CI run 49713672266). Bundle the
+          # runner's libssl/libcrypto next to it and point cargo's
+          # rpath at the bundle lib dir.
+          cp -L /usr/lib/x86_64-linux-gnu/libssl.so.3 \
+                /usr/lib/x86_64-linux-gnu/libcrypto.so.3 \
+                "build/$HOST/stage1/lib/"
+          patchelf --set-rpath '$ORIGIN/../lib' \
+            "build/$HOST/stage1/bin/cargo"
+          ldd "build/$HOST/stage1/bin/cargo"
           ls "build/$HOST/stage1/bin"
           ls "build/$HOST/stage1/lib/rustlib/$WINCE_TARGET/lib"
 
@@ -392,9 +398,8 @@ jobs:
           "$STAGE1/bin/rustc" --print target-list | grep -x "$WINCE_TARGET"
           "$STAGE1/bin/cargo" --version
           ldd "$STAGE1/bin/cargo"
-          if ldd "$STAGE1/bin/cargo" | grep -q 'libssl\|libcrypto'; then
-            echo "cargo still dynamically links OpenSSL (portability)"; exit 1
-          fi
+          # Bundled OpenSSL must be the one resolved (see build step).
+          ldd "$STAGE1/bin/cargo" | grep 'libssl' | grep -q 'stage1/lib'
           cat > /tmp/hello_core.rs <<'EOF'
           #![no_std]
           #![no_main]
