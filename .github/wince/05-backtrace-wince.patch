@@ -203,9 +203,9 @@ new file mode 100644
 +        let off = own - cand;
 +        if off >= text_va && off - text_va < text_vsize {
 +            let mem = (cand + text_va) as *const u8;
-+            // SAFETY: candidate .text page of a MEM_IMAGE region;
-+            // verified readable on device even when VirtualQuery
-+            // reports MEM_RESERVE/PAGE_NOACCESS for image pages.
++            // SAFETY: executed .text pages report MEM_PRIVATE/
++            // MEM_COMMIT, other image pages MEM_IMAGE/
++            // MEM_RESERVE; both readable on device (probe-p).
 +            let mut mbi = MaybeUninit::<MemoryBasicInformation>::zeroed();
 +            let r = unsafe {
 +                VirtualQuery(
@@ -214,7 +214,7 @@ new file mode 100644
 +                    core::mem::size_of::<MemoryBasicInformation>() as u32,
 +                )
 +            };
-+            if r != 0 && unsafe { mbi.assume_init_ref().typ } == 0x1000000 {
++            if r != 0 && { let m = unsafe { mbi.assume_init_ref() }; m.state == 0x1000 || m.typ == 0x1000000 } {
 +                let bytes = unsafe { core::slice::from_raw_parts(mem, 16) };
 +                if bytes == &data[text_raw..text_raw + 16] {
 +                    return Some(cand);
