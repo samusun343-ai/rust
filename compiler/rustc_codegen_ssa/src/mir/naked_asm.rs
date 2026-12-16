@@ -342,7 +342,10 @@ fn prefix_and_suffix<'tcx>(
                         writeln!(begin, ".section .text,\"xr\",one_only,{asm_name}").unwrap();
                     }
                     Env::Unspecified => match &tcx.sess.target.options.os {
-                        Os::Uefi => {
+                        // WinCE is COFF with no env suffix, like UEFI;
+                        // use the same MSVC-style comdat section form,
+                        // which our LLD accepts.
+                        Os::Uefi | Os::Wince => {
                             writeln!(begin, ".section .text,\"xr\",one_only,{asm_name}").unwrap();
                         }
                         _ => bug!("unexpected coff target {}", tcx.sess.target.llvm_target),
