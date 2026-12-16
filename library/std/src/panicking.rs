@@ -407,6 +407,66 @@ pub mod panic_count {
     // panicking thread consumes at least 2 bytes of address space.
     static GLOBAL_PANIC_COUNT: Atomic<usize> = AtomicUsize::new(0);
 
+    // WinCE: every image statically links its own std copy, but
+    // the images form one runtime through the exe unwind hub
+    // (see panic_unwind's canary).  The panic count must be
+    // process-wide for the same reason: the throwing image
+    // increments its own count and the catching image decrements
+    // its own, so a cross-image catch underflows the catcher's
+    // count (setting its always-abort flag) and leaves the
+    // thrower's raised; the next panic then aborts.  The crt
+    // owns the shared count and std delegates when it is
+    // reachable (exe: always; DLL: when the exe hub is present).
+    // Without a hub (foreign exe) the per-image count below is
+    // used, with upstream foreign-exception semantics.
+    #[cfg(target_os = "wince")]
+    mod shared {
+        use super::MustAbort;
+        use crate::ffi::c_int;
+
+        unsafe extern "C" {
+            fn __wince_panic_count_shared() -> c_int;
+            fn __wince_panic_count_increase(run_panic_hook: c_int) -> c_int;
+            fn __wince_panic_count_decrease();
+            fn __wince_panic_count_finished_hook();
+            fn __wince_panic_count_set_always_abort();
+            fn __wince_panic_count_get() -> usize;
+            fn __wince_panic_count_is_zero() -> c_int;
+        }
+
+        pub fn active() -> bool {
+            unsafe { __wince_panic_count_shared() != 0 }
+        }
+
+        pub fn increase(run_panic_hook: bool) -> Option<MustAbort> {
+            match unsafe { __wince_panic_count_increase(run_panic_hook as c_int) } {
+                1 => Some(MustAbort::AlwaysAbort),
+                2 => Some(MustAbort::PanicInHook),
+                _ => None,
+            }
+        }
+
+        pub fn finished_panic_hook() {
+            unsafe { __wince_panic_count_finished_hook() }
+        }
+
+        pub fn decrease() {
+            unsafe { __wince_panic_count_decrease() }
+        }
+
+        pub fn set_always_abort() {
+            unsafe { __wince_panic_count_set_always_abort() }
+        }
+
+        pub fn get_count() -> usize {
+            unsafe { __wince_panic_count_get() }
+        }
+
+        pub fn count_is_zero() -> bool {
+            unsafe { __wince_panic_count_is_zero() != 0 }
+        }
+    }
+
     // Increases the global and local panic count, and returns whether an
     // immediate abort is required.
     //
@@ -414,6 +474,10 @@ pub mod panic_count {
     // hook is currently executing.
     #[must_use = "MustAbort may not be ignored"]
     pub fn increase(run_panic_hook: bool) -> Option<MustAbort> {
+        #[cfg(target_os = "wince")]
+        if shared::active() {
+            return shared::increase(run_panic_hook);
+        }
         let global_count = GLOBAL_PANIC_COUNT.fetch_add(1, Ordering::Relaxed);
         if global_count & ALWAYS_ABORT_FLAG != 0 {
             // Do *not* access thread-local state, we might be after a `fork`.
@@ -431,6 +495,10 @@ pub mod panic_count {
     }
 
     pub fn finished_panic_hook() {
+        #[cfg(target_os = "wince")]
+        if shared::active() {
+            return shared::finished_panic_hook();
+        }
         LOCAL_PANIC_COUNT.with(|c| {
             let (count, _) = c.get();
             c.set((count, false));
@@ -438,6 +506,10 @@ pub mod panic_count {
     }
 
     pub fn decrease() {
+        #[cfg(target_os = "wince")]
+        if shared::active() {
+            return shared::decrease();
+        }
         GLOBAL_PANIC_COUNT.fetch_sub(1, Ordering::Relaxed);
         LOCAL_PANIC_COUNT.with(|c| {
             let (count, _) = c.get();
@@ -446,12 +518,20 @@ pub mod panic_count {
     }
 
     pub fn set_always_abort() {
+        #[cfg(target_os = "wince")]
+        if shared::active() {
+            return shared::set_always_abort();
+        }
         GLOBAL_PANIC_COUNT.fetch_or(ALWAYS_ABORT_FLAG, Ordering::Relaxed);
     }
 
     // Disregards ALWAYS_ABORT_FLAG
     #[must_use]
     pub fn get_count() -> usize {
+        #[cfg(target_os = "wince")]
+        if shared::active() {
+            return shared::get_count();
+        }
         LOCAL_PANIC_COUNT.with(|c| c.get().0)
     }
 
@@ -459,6 +539,10 @@ pub mod panic_count {
     #[must_use]
     #[inline]
     pub fn count_is_zero() -> bool {
+        #[cfg(target_os = "wince")]
+        if shared::active() {
+            return shared::count_is_zero();
+        }
         if GLOBAL_PANIC_COUNT.load(Ordering::Relaxed) & !ALWAYS_ABORT_FLAG == 0 {
             // Fast path: if `GLOBAL_PANIC_COUNT` is zero, all threads
             // (including the current one) will have `LOCAL_PANIC_COUNT`
