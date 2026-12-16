@@ -434,11 +434,11 @@ pub mod panic_count {
             fn __wince_panic_count_is_zero() -> c_int;
         }
 
-        pub fn active() -> bool {
+        pub(super) fn active() -> bool {
             unsafe { __wince_panic_count_shared() != 0 }
         }
 
-        pub fn increase(run_panic_hook: bool) -> Option<MustAbort> {
+        pub(super) fn increase(run_panic_hook: bool) -> Option<MustAbort> {
             match unsafe { __wince_panic_count_increase(run_panic_hook as c_int) } {
                 1 => Some(MustAbort::AlwaysAbort),
                 2 => Some(MustAbort::PanicInHook),
@@ -446,23 +446,23 @@ pub mod panic_count {
             }
         }
 
-        pub fn finished_panic_hook() {
+        pub(super) fn finished_panic_hook() {
             unsafe { __wince_panic_count_finished_hook() }
         }
 
-        pub fn decrease() {
+        pub(super) fn decrease() {
             unsafe { __wince_panic_count_decrease() }
         }
 
-        pub fn set_always_abort() {
+        pub(super) fn set_always_abort() {
             unsafe { __wince_panic_count_set_always_abort() }
         }
 
-        pub fn get_count() -> usize {
+        pub(super) fn get_count() -> usize {
             unsafe { __wince_panic_count_get() }
         }
 
-        pub fn count_is_zero() -> bool {
+        pub(super) fn count_is_zero() -> bool {
             unsafe { __wince_panic_count_is_zero() != 0 }
         }
     }
