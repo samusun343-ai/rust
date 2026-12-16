@@ -48,6 +48,32 @@ use unwind as uw;
 // this copy and some other copy (which needs to be treated as foreign exception).
 static CANARY: u8 = 0;
 
+// WinCE: every image (exe and each DLL) statically links its own
+// std copy, but the images form one runtime through the exe
+// unwind hub (wince-sysroot/crt/unwind_hub.h in the LLVM fork):
+// .exidx lookup crosses images and heap allocation delegates to
+// the exe.  Panic identity must therefore be process-wide too,
+// or catch_unwind in another image aborts on a "foreign"
+// exception.  The crt provides one token address per process
+// through __wince_rust_canary (exe: its own token; DLL: the exe
+// hub's token, or null when no hub is present, e.g. a foreign
+// exe).  Null keeps the per-image canary and upstream foreign
+// semantics.  The symbol is always defined by the WinCE crt
+// (crt0.c / crt0_dll.c), which every std link includes.
+#[cfg(target_os = "wince")]
+fn canary() -> *const u8 {
+    unsafe extern "C" {
+        fn __wince_rust_canary() -> *const u8;
+    }
+    let token = unsafe { __wince_rust_canary() };
+    if token.is_null() { &CANARY } else { token }
+}
+
+#[cfg(not(target_os = "wince"))]
+fn canary() -> *const u8 {
+    &CANARY
+}
+
 // NOTE(nbdd0121)
 // There is an ABI stability requirement on this struct.
 // The first two field must be `_Unwind_Exception` and `canary`,
@@ -66,7 +92,7 @@ pub(crate) fn panic(data: &mut dyn PanicPayload) -> u32 {
             exception_cleanup: Some(exception_cleanup),
             private: [core::ptr::null(); _],
         },
-        canary: &CANARY,
+        canary: canary(),
         cause: data.take_box(),
     });
     let exception_param = Box::into_raw(exception) as *mut uw::_Unwind_Exception;
@@ -93,7 +119,7 @@ pub(crate) unsafe fn cleanup(ptr: *mut u8) -> Box<dyn Any + Send> {
         // Just access the canary field, avoid accessing the entire `Exception` as
         // it can be a foreign Rust exception.
         let canary = (&raw const (*exception).canary).read();
-        if !ptr::eq(canary, &CANARY) {
+        if !ptr::eq(canary, canary()) {
             // A foreign Rust exception, treat it slightly differently from other
             // foreign exceptions, because call into `_Unwind_DeleteException` will
             // call into `__rust_drop_panic` which produces a confusing
