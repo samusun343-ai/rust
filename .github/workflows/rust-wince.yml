@@ -457,7 +457,7 @@ jobs:
           # Host std too: cargo build scripts and proc-macros are host
           # binaries and need std in the stage1 sysroot (measured
           # locally: E0463 can't find crate for std, host target).
-          python3 x.py build --stage 1 library/std --target "$HOST"
+          python3 x.py build --stage 1 library/std library/proc_macro --target "$HOST"
 
       - name: Smoke test cargo build for WinCE target
         # `cargo build --target armv5te-unknown-wince` in one step, using
