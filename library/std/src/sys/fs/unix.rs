@@ -33,6 +33,7 @@ use libc::{
     target_os = "hurd",
     target_os = "l4re",
 )))]
+#[cfg_attr(target_os = "wince", allow(unused_imports))]
 use libc::{
     dirent as dirent64, fstat as fstat64, ftruncate as ftruncate64, lseek as lseek64,
     lstat as lstat64, off_t as off64_t, open as open64, stat as stat64,

@@ -291,6 +291,7 @@ impl fmt::Debug for NamedMutexGuard<'_> {
     }
 }
 
+#[stable(feature = "rust1", since = "1.0.0")]
 impl Drop for NamedMutexGuard<'_> {
     fn drop(&mut self) {
         // A failed release here (ownership already given up through
@@ -552,6 +553,7 @@ impl fmt::Debug for NamedSemaphorePermit<'_> {
     }
 }
 
+#[stable(feature = "rust1", since = "1.0.0")]
 impl Drop for NamedSemaphorePermit<'_> {
     fn drop(&mut self) {
         let _ = self.semaphore.release(1);

@@ -1352,7 +1352,7 @@ impl ExitStatus {
         } else {
             code & 0xff
         };
-        ExitStatus(((byte as c_int) << 8), Some(code))
+        ExitStatus((byte as c_int) << 8, Some(code))
     }
 
     #[cfg(target_os = "linux")]

@@ -2740,6 +2740,13 @@ impl AsInner<fs_imp::FilePermissions> for Permissions {
     }
 }
 
+impl AsInnerMut<fs_imp::FilePermissions> for Permissions {
+    #[inline]
+    fn as_inner_mut(&mut self) -> &mut fs_imp::FilePermissions {
+        &mut self.0
+    }
+}
+
 #[stable(feature = "rust1", since = "1.0.0")]
 impl Iterator for ReadDir {
     type Item = io::Result<DirEntry>;

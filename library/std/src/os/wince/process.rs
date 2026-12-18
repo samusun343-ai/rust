@@ -438,7 +438,7 @@ pub fn current_env_block() -> Vec<u16> {
         let mut entry = key;
         entry.push("=");
         entry.push(&value);
-        block.extend(super::ffi::OsStrExt::encode_wide(&entry));
+        block.extend(super::ffi::OsStrExt::encode_wide(entry.as_os_str()));
         block.push(0);
     }
     block.push(0);
