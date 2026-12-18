@@ -546,6 +546,7 @@ struct Mode(mode_t);
 
 cfg_has_statx! {{
     impl FileAttr {
+        #[cfg_attr(target_os = "wince", allow(dead_code))]
         fn from_stat64(stat: stat64) -> Self {
             Self { stat, statx_extra_fields: None }
         }

@@ -405,6 +405,7 @@ impl Command {
         self.async_pipes = enabled;
     }
     #[cfg(target_os = "wince")]
+    #[allow(dead_code)]
     pub fn get_async_pipes(&self) -> bool {
         self.async_pipes
     }

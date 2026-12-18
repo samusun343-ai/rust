@@ -15,9 +15,9 @@
 use libc::MSG_NOSIGNAL;
 
 use super::{SocketAddr, sockaddr_un};
-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
+#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"))]
 use super::{SocketAncillary, recv_vectored_with_ancillary_from, send_vectored_with_ancillary_to};
-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
+#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"))]
 use crate::io::{IoSlice, IoSliceMut};
 use crate::net::Shutdown;
 use crate::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -406,11 +406,11 @@ impl UnixDatagram {
     /// # Examples
     ///
     #[cfg_attr(
-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
+        any(target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"),
         doc = "```no_run"
     )]
     #[cfg_attr(
-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
+        not(any(target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince")),
         doc = "```ignore"
     )]
     /// #![feature(unix_socket_ancillary_data)]
@@ -442,7 +442,7 @@ impl UnixDatagram {
     ///     Ok(())
     /// }
     /// ```
-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
+    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"))]
     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
     pub fn recv_vectored_with_ancillary_from(
         &self,
@@ -462,11 +462,11 @@ impl UnixDatagram {
     /// # Examples
     ///
     #[cfg_attr(
-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
+        any(target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"),
         doc = "```no_run"
     )]
     #[cfg_attr(
-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
+        not(any(target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince")),
         doc = "```ignore"
     )]
     /// #![feature(unix_socket_ancillary_data)]
@@ -498,7 +498,7 @@ impl UnixDatagram {
     ///     Ok(())
     /// }
     /// ```
-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
+    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"))]
     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
     pub fn recv_vectored_with_ancillary(
         &self,
@@ -612,11 +612,11 @@ impl UnixDatagram {
     /// # Examples
     ///
     #[cfg_attr(
-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
+        any(target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"),
         doc = "```no_run"
     )]
     #[cfg_attr(
-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
+        not(any(target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince")),
         doc = "```ignore"
     )]
     /// #![feature(unix_socket_ancillary_data)]
@@ -642,7 +642,7 @@ impl UnixDatagram {
     ///     Ok(())
     /// }
     /// ```
-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
+    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"))]
     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
     pub fn send_vectored_with_ancillary_to<P: AsRef<Path>>(
         &self,
@@ -660,11 +660,11 @@ impl UnixDatagram {
     /// # Examples
     ///
     #[cfg_attr(
-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
+        any(target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"),
         doc = "```no_run"
     )]
     #[cfg_attr(
-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
+        not(any(target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince")),
         doc = "```ignore"
     )]
     /// #![feature(unix_socket_ancillary_data)]
@@ -690,7 +690,7 @@ impl UnixDatagram {
     ///     Ok(())
     /// }
     /// ```
-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
+    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin", target_os = "wince"))]
     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
     pub fn send_vectored_with_ancillary(
         &self,
