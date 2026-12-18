@@ -20,6 +20,7 @@
 
 #![stable(feature = "raw_ext", since = "1.1.0")]
 
+pub mod console;
 pub mod ffi;
 pub mod fs;
 pub mod io;
@@ -27,6 +28,7 @@ pub mod net;
 pub mod process;
 #[stable(feature = "raw_ext", since = "1.1.0")]
 pub mod raw;
+pub mod sync;
 #[stable(feature = "thread_extensions", since = "1.9.0")]
 pub mod thread;
 pub mod time;
@@ -35,7 +37,8 @@ pub mod time;
 ///
 /// Includes the Windows CE extension traits. Note the name collisions
 /// with `std::os::unix::prelude` (`OsStrExt`, `MetadataExt`,
-/// `CommandExt`, `OpenOptionsExt`): glob-importing both preludes makes
+/// `CommandExt`, `OpenOptionsExt`, `PermissionsExt`, `FileExt`,
+/// `ExitStatusExt`): glob-importing both preludes makes
 /// those names ambiguous, which is deliberate — the semantics differ.
 #[stable(feature = "rust1", since = "1.0.0")]
 pub mod prelude {
@@ -44,14 +47,17 @@ pub mod prelude {
     pub use super::ffi::{EncodeWide, OsStrExt, OsStringExt};
     #[doc(no_inline)]
     #[stable(feature = "rust1", since = "1.0.0")]
-    pub use super::fs::{MetadataExt, OpenOptionsExt};
+    pub use super::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     #[doc(no_inline)]
     #[stable(feature = "rust1", since = "1.0.0")]
     pub use super::io::{
         AsHandle, AsRawHandle, AsRawSocket, AsSocket, BorrowedHandle, BorrowedSocket,
         FromRawHandle, FromRawSocket, IntoRawHandle, IntoRawSocket, OwnedHandle, OwnedSocket,
-        RawHandle, RawSocket,
+        RawHandle, RawSocket, StdioExt,
     };
+    #[doc(no_inline)]
+    #[stable(feature = "rust1", since = "1.0.0")]
+    pub use super::process::{CommandExt, ExitStatusExt};
     #[doc(no_inline)]
     #[stable(feature = "rust1", since = "1.0.0")]
     pub use super::time::SystemTimeExt;

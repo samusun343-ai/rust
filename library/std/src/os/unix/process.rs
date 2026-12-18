@@ -44,16 +44,28 @@ pub impl(self) trait CommandExt {
     /// process if no groups have been specified.
     /// This removes supplementary groups that might have given the child
     /// unwanted permissions.
+    #[cfg_attr(
+        target_os = "wince",
+        doc = "On Windows CE this is Conditional: there is one identity, requesting it spawns normally, and requesting any other user ID fails the spawn with a permission error."
+    )]
     #[stable(feature = "rust1", since = "1.0.0")]
     fn uid(&mut self, id: UserId) -> &mut process::Command;
 
     /// Similar to `uid`, but sets the group ID of the child process. This has
     /// the same semantics as the `uid` field.
+    #[cfg_attr(
+        target_os = "wince",
+        doc = "On Windows CE this is Conditional, like `uid`: only the single existing group ID can be requested."
+    )]
     #[stable(feature = "rust1", since = "1.0.0")]
     fn gid(&mut self, id: GroupId) -> &mut process::Command;
 
     /// Sets the supplementary group IDs for the calling process. Translates to
     /// a `setgroups` call in the child process.
+    #[cfg_attr(
+        target_os = "wince",
+        doc = "On Windows CE this is Conditional, like `uid`: the requested supplementary groups must be exactly the current set."
+    )]
     #[unstable(feature = "setgroups", issue = "90747")]
     fn groups(&mut self, groups: &[GroupId]) -> &mut process::Command;
 
@@ -106,6 +118,10 @@ pub impl(self) trait CommandExt {
     /// [`std::env`]: mod@crate::env
     /// [`Error::new`]: ../../../io/struct.Error.html#method.new
     /// [`Error::other`]: ../../../io/struct.Error.html#method.other
+    #[cfg_attr(
+        target_os = "wince",
+        doc = "On Windows CE, spawning with a `pre_exec` closure fails: there is no `fork`, so the closure cannot run in the child, and it is not run in the parent under this name. Use `std::os::wince::process::CommandExt::pre_spawn` for parent-side setup and the spawn attributes for child state."
+    )]
     #[stable(feature = "process_pre_exec", since = "1.34.0")]
     unsafe fn pre_exec<F>(&mut self, f: F) -> &mut process::Command
     where
@@ -213,6 +229,10 @@ pub impl(self) trait CommandExt {
     /// If no directory has been specified with [`process::Command::current_dir`], this will set the
     /// directory to `/`, to avoid leaving the current directory outside the chroot. (This is an
     /// intentional difference from the underlying `chroot` system call.)
+    #[cfg_attr(
+        target_os = "wince",
+        doc = "On Windows CE this is Emulated: the child gets a per-process root prefix in the POSIX layer, so its absolute POSIX paths resolve under the given directory. Native paths passed directly to coredll are not rewritten."
+    )]
     #[unstable(feature = "process_chroot", issue = "141298")]
     fn chroot<P: AsRef<Path>>(&mut self, dir: P) -> &mut process::Command;
 

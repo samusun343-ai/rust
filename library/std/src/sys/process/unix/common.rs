@@ -109,6 +109,31 @@ pub struct Command {
     setsid: bool,
     #[cfg(target_os = "wince")]
     creation_flags: u32,
+    // Native spawn options set through `os::wince::process::CommandExt`,
+    // carried to the spawn implementation as spawn attributes.
+    #[cfg(target_os = "wince")]
+    show_window: Option<u16>,
+    #[cfg(target_os = "wince")]
+    desktop: Option<CString>,
+    // Per-argument quoting mode, parallel to `args` (index 0 is the
+    // program): 0 = quote normally, 1 = raw (no quoting), 2 = force
+    // quotes. The spawn layer builds the native command line, so it
+    // is told the mode of each argument rather than `std` building
+    // the command line itself.
+    #[cfg(target_os = "wince")]
+    arg_modes: Vec<u8>,
+    #[cfg(target_os = "wince")]
+    async_pipes: bool,
+    // Raw UTF-16 environment block for the child, overriding the
+    // portable environment options (a conflict is an error at spawn).
+    #[cfg(target_os = "wince")]
+    env_block: Option<Vec<u16>>,
+    // Parent-side hooks run immediately before spawning. This is the
+    // alternative specification for `pre_exec`, which cannot run
+    // code in the child without `fork`: these run in the parent,
+    // with parent semantics, and are documented as such.
+    #[cfg(target_os = "wince")]
+    pre_spawn_closures: Vec<Box<dyn FnMut() -> io::Result<()> + Send + Sync>>,
 }
 
 // passed to do_exec() with configuration of what the child stdio should look
@@ -191,6 +216,18 @@ impl Command {
             setsid: false,
             #[cfg(target_os = "wince")]
             creation_flags: 0,
+            #[cfg(target_os = "wince")]
+            show_window: None,
+            #[cfg(target_os = "wince")]
+            desktop: None,
+            #[cfg(target_os = "wince")]
+            arg_modes: vec![0],
+            #[cfg(target_os = "wince")]
+            async_pipes: false,
+            #[cfg(target_os = "wince")]
+            env_block: None,
+            #[cfg(target_os = "wince")]
+            pre_spawn_closures: Vec::new(),
         }
     }
 
@@ -203,6 +240,22 @@ impl Command {
     pub fn arg(&mut self, arg: &OsStr) {
         let arg = os2c(arg, &mut self.saw_nul);
         self.args.push(arg);
+        #[cfg(target_os = "wince")]
+        self.arg_modes.push(0);
+    }
+
+    #[cfg(target_os = "wince")]
+    pub fn raw_arg(&mut self, arg: &OsStr) {
+        let arg = os2c(arg, &mut self.saw_nul);
+        self.args.push(arg);
+        self.arg_modes.push(1);
+    }
+
+    #[cfg(target_os = "wince")]
+    pub fn force_quotes_arg(&mut self, arg: &OsStr) {
+        let arg = os2c(arg, &mut self.saw_nul);
+        self.args.push(arg);
+        self.arg_modes.push(2);
     }
 
     pub fn cwd(&mut self, dir: &OsStr) {
@@ -327,6 +380,116 @@ impl Command {
     pub fn get_creation_flags(&self) -> u32 {
         self.creation_flags
     }
+    #[cfg(target_os = "wince")]
+    pub fn show_window(&mut self, cmd_show: u16) {
+        self.show_window = Some(cmd_show);
+    }
+    #[cfg(target_os = "wince")]
+    pub fn get_show_window(&self) -> Option<u16> {
+        self.show_window
+    }
+    #[cfg(target_os = "wince")]
+    pub fn desktop(&mut self, desktop: &OsStr) {
+        self.desktop = Some(os2c(desktop, &mut self.saw_nul));
+    }
+    #[cfg(target_os = "wince")]
+    pub fn get_desktop(&self) -> Option<&CStr> {
+        self.desktop.as_deref()
+    }
+    #[cfg(target_os = "wince")]
+    pub fn get_arg_modes(&self) -> &[u8] {
+        &self.arg_modes
+    }
+    #[cfg(target_os = "wince")]
+    pub fn async_pipes(&mut self, enabled: bool) {
+        self.async_pipes = enabled;
+    }
+    #[cfg(target_os = "wince")]
+    pub fn get_async_pipes(&self) -> bool {
+        self.async_pipes
+    }
+    #[cfg(target_os = "wince")]
+    pub fn env_block(&mut self, block: &[u16]) {
+        self.env_block = Some(block.to_vec());
+    }
+    #[cfg(target_os = "wince")]
+    pub fn pre_spawn(&mut self, f: Box<dyn FnMut() -> io::Result<()> + Send + Sync>) {
+        self.pre_spawn_closures.push(f);
+    }
+    #[cfg(target_os = "wince")]
+    pub fn run_pre_spawn(&mut self) -> io::Result<()> {
+        for closure in self.pre_spawn_closures.iter_mut() {
+            closure()?;
+        }
+        Ok(())
+    }
+
+    /// Parses a raw UTF-16 environment block into the `envp` form,
+    /// if one was set. The block is a sequence of
+    /// `KEY=value` entries, each NUL-terminated, ended by an empty
+    /// entry (a second NUL) or by the end of the slice. Malformed
+    /// blocks (an entry without `=`, an empty key, unpaired
+    /// surrogates, a key/value containing NUL) and combining a
+    /// block with portable environment changes are errors, never
+    /// silently repaired or merged.
+    #[cfg(target_os = "wince")]
+    pub fn capture_env_block(&mut self) -> io::Result<Option<CStringArray>> {
+        let Some(block) = self.env_block.clone() else {
+            return Ok(None);
+        };
+        if self.env.does_clear() || self.env.iter().next().is_some() {
+            return Err(io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "env_block cannot be combined with env/env_clear changes",
+            ));
+        }
+        let mut result = CStringArray::with_capacity(0);
+        let mut start = 0usize;
+        loop {
+            if start >= block.len() {
+                break;
+            }
+            let end = block[start..]
+                .iter()
+                .position(|&unit| unit == 0)
+                .map_or(block.len(), |pos| start + pos);
+            let entry = &block[start..end];
+            if entry.is_empty() {
+                break;
+            }
+            let text: String = char::decode_utf16(entry.iter().copied())
+                .collect::<Result<_, _>>()
+                .map_err(|_| {
+                    io::const_error!(
+                        io::ErrorKind::InvalidInput,
+                        "env_block contains unpaired surrogates",
+                    )
+                })?;
+            let Some(eq) = text.find('=') else {
+                return Err(io::const_error!(
+                    io::ErrorKind::InvalidInput,
+                    "env_block entry is not of the form KEY=value",
+                ));
+            };
+            if eq == 0 {
+                return Err(io::const_error!(
+                    io::ErrorKind::InvalidInput,
+                    "env_block entry has an empty key",
+                ));
+            }
+            match CString::new(text) {
+                Ok(item) => result.push(item),
+                Err(_) => {
+                    return Err(io::const_error!(
+                        io::ErrorKind::InvalidInput,
+                        "env_block entry contains a nul byte",
+                    ));
+                }
+            }
+            start = end + 1;
+        }
+        Ok(Some(result))
+    }
 
     pub fn get_closures(&mut self) -> &mut Vec<Box<dyn FnMut() -> io::Result<()> + Send + Sync>> {
         &mut self.closures
@@ -377,9 +540,13 @@ impl Command {
         let stdin = self.stdin.as_ref().unwrap_or(default_stdin);
         let stdout = self.stdout.as_ref().unwrap_or(&default);
         let stderr = self.stderr.as_ref().unwrap_or(&default);
-        let (their_stdin, our_stdin) = stdin.to_child_stdio(true)?;
-        let (their_stdout, our_stdout) = stdout.to_child_stdio(false)?;
-        let (their_stderr, our_stderr) = stderr.to_child_stdio(false)?;
+        #[cfg(target_os = "wince")]
+        let async_pipes = self.async_pipes;
+        #[cfg(not(target_os = "wince"))]
+        let async_pipes = false;
+        let (their_stdin, our_stdin) = stdin.to_child_stdio(true, async_pipes)?;
+        let (their_stdout, our_stdout) = stdout.to_child_stdio(false, async_pipes)?;
+        let (their_stderr, our_stderr) = stderr.to_child_stdio(false, async_pipes)?;
         let ours = StdioPipes { stdin: our_stdin, stdout: our_stdout, stderr: our_stderr };
         let theirs = ChildPipes { stdin: their_stdin, stdout: their_stdout, stderr: their_stderr };
         Ok((ours, theirs))
@@ -413,7 +580,11 @@ fn construct_envp(env: BTreeMap<OsString, OsString>, saw_nul: &mut bool) -> CStr
 }
 
 impl Stdio {
-    pub fn to_child_stdio(&self, readable: bool) -> io::Result<(ChildStdio, Option<ChildPipe>)> {
+    pub fn to_child_stdio(
+        &self,
+        readable: bool,
+        async_pipes: bool,
+    ) -> io::Result<(ChildStdio, Option<ChildPipe>)> {
         match *self {
             Stdio::Inherit => Ok((ChildStdio::Inherit, None)),
 
@@ -440,6 +611,16 @@ impl Stdio {
             Stdio::MakePipe => {
                 let (reader, writer) = pipe()?;
                 let (ours, theirs) = if readable { (writer, reader) } else { (reader, writer) };
+                // Async pipes: the parent end is nonblocking (and
+                // therefore pollable), which is the overlapped-pipe
+                // capability in POSIX terms. The child end is an
+                // ordinary blocking descriptor, as on desktop
+                // Windows. Reads/writes on the parent end may
+                // return `WouldBlock`; that is the documented
+                // meaning of the option here, not a side effect.
+                if async_pipes {
+                    ours.set_nonblocking(true)?;
+                }
                 Ok((ChildStdio::Owned(theirs), Some(ours)))
             }
 
@@ -541,6 +722,24 @@ impl fmt::Debug for Command {
             }
             if self.pgroup.is_some() {
                 debug_command.field("pgroup", &self.pgroup);
+            }
+            #[cfg(target_os = "wince")]
+            {
+                if self.creation_flags != 0 {
+                    debug_command.field("creation_flags", &self.creation_flags);
+                }
+                if self.show_window.is_some() {
+                    debug_command.field("show_window", &self.show_window);
+                }
+                if self.desktop.is_some() {
+                    debug_command.field("desktop", &self.desktop);
+                }
+                if self.async_pipes {
+                    debug_command.field("async_pipes", &self.async_pipes);
+                }
+                if self.env_block.is_some() {
+                    debug_command.field("env_block", &self.env_block);
+                }
             }
 
             #[cfg(target_os = "linux")]

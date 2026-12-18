@@ -27,9 +27,10 @@
 use super::raw::{HANDLE, SOCKET};
 use crate::ffi::c_void;
 use crate::fmt;
+use crate::io;
 use crate::marker::PhantomData;
 use crate::mem::ManuallyDrop;
-use crate::os::fd::{AsRawFd, FromRawFd, RawFd};
+use crate::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// A raw Windows CE handle. See [`super::raw::HANDLE`].
 #[stable(feature = "rust1", since = "1.0.0")]
@@ -66,6 +67,30 @@ pub const INVALID_SOCKET: RawSocket = !0;
 // * `__wince_pthread_to_handle`: borrowed thread handle for a
 //   `pthread_t` created through the pthread layer, or null for the
 //   main thread / foreign threads. Must not be closed by the caller.
+// * `__wince_duplicate_handle`: duplicates a native handle within
+//   this process, returning a new owned handle, or null with `errno`
+//   set. The duplicate refers to the same kernel object with the
+//   same access rights; closing either does not close the other.
+// * `__wince_pid_detach_handle` / `__wince_pthread_detach_handle`:
+//   like the borrowed lookups, but ownership of the native handle
+//   (and, for a child, wait responsibility; for a thread, the join
+//   registration) transfers to the caller and the registry entry is
+//   removed. Null on failure, registry untouched.
+// * `__wince_std_handle` / `__wince_set_std_handle`: borrowed native
+//   std handle for slot 0/1/2 (null when detached/synthetic), and
+//   replacement of a slot by a duplicate of the given handle (null
+//   detaches to the null device). The fd table slot and the native
+//   std handle are updated together, so portable stdio, `isatty`,
+//   and native code observe the same object. Returns 0, or -1 with
+//   `errno` set; on failure the slot is unchanged.
+// * `__wince_native_error_to_errno`: maps a native `GetLastError` /
+//   Winsock error code to the POSIX layer's `errno` value for the
+//   same condition, or 0 when there is no honest mapping. This is
+//   the single place that mapping lives; `std` does not keep a
+//   second table that could disagree with the POSIX layer.
+// * `__wince_ws2_get_last_error`: the calling thread's Winsock error
+//   code (`WSAGetLastError`), kept separate from both `errno` and
+//   `GetLastError`.
 pub(crate) mod base {
     use super::{HANDLE, SOCKET};
     use crate::ffi::c_int;
@@ -78,7 +103,14 @@ pub(crate) mod base {
         pub fn __wince_fd_detach_socket(fd: c_int) -> SOCKET;
         pub fn __wince_socket_to_fd(socket: SOCKET) -> c_int;
         pub fn __wince_pid_to_handle(pid: c_int) -> HANDLE;
+        pub fn __wince_pid_detach_handle(pid: c_int) -> HANDLE;
         pub fn __wince_pthread_to_handle(thread: libc::pthread_t) -> HANDLE;
+        pub fn __wince_pthread_detach_handle(thread: libc::pthread_t) -> HANDLE;
+        pub fn __wince_duplicate_handle(handle: HANDLE) -> HANDLE;
+        pub fn __wince_std_handle(which: c_int) -> HANDLE;
+        pub fn __wince_set_std_handle(which: c_int, handle: HANDLE) -> c_int;
+        pub fn __wince_native_error_to_errno(code: u32) -> c_int;
+        pub fn __wince_ws2_get_last_error() -> c_int;
 
         // Provided by name by the sysroot coredll/ws2 import libraries.
         pub fn CloseHandle(handle: HANDLE) -> c_int;
@@ -121,6 +153,71 @@ pub fn set_last_error(code: u32) {
     unsafe { base::SetLastError(code) }
 }
 
+/// Builds an [`io::Error`] from a native error code, as reported by
+/// [`get_last_error`] or [`wsa_get_last_error`].
+///
+/// Classification: **Emulated** (translation). The native code is
+/// mapped to the POSIX layer's `errno` for the same condition by the
+/// sysroot, which owns that mapping, and the resulting error is the
+/// ordinary portable error for that `errno`:
+/// [`raw_os_error`](io::Error::raw_os_error) therefore returns the
+/// `errno`, *not* the native code. When the sysroot has no honest
+/// mapping for the code, this returns an
+/// [`Uncategorized`](io::ErrorKind::Uncategorized) error whose
+/// message carries the native code, rather than inventing a
+/// different condition. A code of 0 (no error) likewise yields an
+/// `Uncategorized` error stating so; it is not turned into success.
+#[stable(feature = "rust1", since = "1.0.0")]
+pub fn error_from_native_code(code: u32) -> io::Error {
+    if code != 0 {
+        let errno = unsafe { base::__wince_native_error_to_errno(code) };
+        if errno != 0 {
+            return io::Error::from_raw_os_error(errno);
+        }
+    }
+    io::Error::new(
+        io::ErrorKind::Uncategorized,
+        format!("native Windows CE error {code} (no errno mapping)"),
+    )
+}
+
+/// Builds an [`io::Error`] from the calling thread's current native
+/// error code ([`get_last_error`]).
+///
+/// Classification: **Emulated** (translation); see
+/// [`error_from_native_code`] for the mapping rules. Call this
+/// immediately after the failing native call, before any intervening
+/// POSIX-layer or `std` call can overwrite the code.
+#[stable(feature = "rust1", since = "1.0.0")]
+pub fn error_from_last_error() -> io::Error {
+    error_from_native_code(get_last_error())
+}
+
+/// Returns the calling thread's Winsock error code, as
+/// `WSAGetLastError` reports it.
+///
+/// Classification: **Native**. This is neither `errno` nor
+/// [`get_last_error`]: Winsock failures report here, and only here,
+/// when the failing call was made directly through native bindings.
+/// Portable socket errors carry the POSIX layer's `errno` as usual.
+/// The code is only meaningful immediately after a direct Winsock
+/// call.
+#[stable(feature = "rust1", since = "1.0.0")]
+pub fn wsa_get_last_error() -> i32 {
+    unsafe { base::__wince_ws2_get_last_error() }
+}
+
+/// Builds an [`io::Error`] from the calling thread's current Winsock
+/// error code ([`wsa_get_last_error`]).
+///
+/// Classification: **Emulated** (translation); see
+/// [`error_from_native_code`]. Winsock codes are native codes and go
+/// through the same sysroot mapping.
+#[stable(feature = "rust1", since = "1.0.0")]
+pub fn error_from_wsa_last_error() -> io::Error {
+    error_from_native_code(wsa_get_last_error() as u32)
+}
+
 /// A borrowed Windows CE handle.
 ///
 /// Analogous to `&'a T`: it does not close the handle on drop, and the
@@ -155,6 +252,36 @@ impl BorrowedHandle<'_> {
     pub fn is_null(&self) -> bool {
         self.handle.is_null()
     }
+
+    /// Duplicates the borrowed handle into a new owned handle
+    /// referring to the same kernel object.
+    ///
+    /// Classification: **Native** (handle duplication in the sysroot
+    /// base layer). Closing the duplicate does not close the
+    /// original, and vice versa. A null borrowed handle is an
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput) error, not a
+    /// duplicated null.
+    #[stable(feature = "io_safety", since = "1.63.0")]
+    pub fn try_clone_to_owned(&self) -> io::Result<OwnedHandle> {
+        duplicate_handle(self.handle)
+    }
+}
+
+fn duplicate_handle(handle: RawHandle) -> io::Result<OwnedHandle> {
+    if handle.is_null()
+        || handle == crate::ptr::with_exposed_provenance_mut::<c_void>(usize::MAX)
+    {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "cannot duplicate a null or invalid handle"
+        ));
+    }
+    let dup = unsafe { base::__wince_duplicate_handle(handle) };
+    if dup.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(OwnedHandle { handle: dup })
+    }
 }
 
 #[stable(feature = "io_safety", since = "1.63.0")]
@@ -181,6 +308,22 @@ pub struct OwnedHandle {
 unsafe impl Send for OwnedHandle {}
 #[stable(feature = "io_safety", since = "1.63.0")]
 unsafe impl Sync for OwnedHandle {}
+
+impl OwnedHandle {
+    /// Duplicates this handle into a new owned handle referring to
+    /// the same kernel object, with the same access rights.
+    ///
+    /// Classification: **Native** (handle duplication in the sysroot
+    /// base layer), mirroring `std::os::windows::io::OwnedHandle::try_clone`.
+    /// Closing either handle does not close the other. A null or
+    /// `INVALID_HANDLE_VALUE` owned handle is an
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput) error, not a
+    /// duplicated invalid value.
+    #[stable(feature = "io_safety", since = "1.63.0")]
+    pub fn try_clone(&self) -> io::Result<OwnedHandle> {
+        duplicate_handle(self.handle)
+    }
+}
 
 #[stable(feature = "io_safety", since = "1.63.0")]
 impl fmt::Debug for OwnedHandle {
@@ -483,6 +626,34 @@ pub(crate) fn adopt_socket(socket: RawSocket) -> RawFd {
     fd
 }
 
+/// Fallible adoption: on failure ownership of the handle stays with
+/// the caller (see the base contract above).
+pub(crate) fn try_adopt_handle(handle: RawHandle) -> io::Result<RawFd> {
+    let fd = unsafe { base::__wince_handle_to_fd(handle) };
+    if fd >= 0 { Ok(fd) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Fallible adoption: on failure ownership of the socket stays with
+/// the caller (see the base contract above).
+pub(crate) fn try_adopt_socket(socket: RawSocket) -> io::Result<RawFd> {
+    let fd = unsafe { base::__wince_socket_to_fd(socket) };
+    if fd >= 0 { Ok(fd) } else { Err(io::Error::last_os_error()) }
+}
+
+/// Fallible detach: `None` when the descriptor has no native handle
+/// behind it, in which case the descriptor is untouched.
+pub(crate) fn try_detach_handle(fd: RawFd) -> Option<RawHandle> {
+    let handle = unsafe { base::__wince_fd_detach_handle(fd) };
+    if handle.is_null() { None } else { Some(handle) }
+}
+
+/// Fallible detach: `None` when the descriptor has no native socket
+/// behind it, in which case the descriptor is untouched.
+pub(crate) fn try_detach_socket(fd: RawFd) -> Option<RawSocket> {
+    let socket = unsafe { base::__wince_fd_detach_socket(fd) };
+    if socket == INVALID_SOCKET { None } else { Some(socket) }
+}
+
 macro_rules! impl_handle_for_fd_type {
     ($($t:ty),+ $(,)?) => {$(
         #[stable(feature = "rust1", since = "1.0.0")]
@@ -536,5 +707,126 @@ impl From<crate::fs::File> for OwnedHandle {
 impl From<OwnedHandle> for crate::fs::File {
     fn from(handle: OwnedHandle) -> crate::fs::File {
         unsafe { crate::fs::File::from_raw_handle(handle.into_raw_handle()) }
+    }
+}
+
+/// Windows CE-specific extensions to the standard I/O handles
+/// ([`Stdin`](io::Stdin), [`Stdout`](io::Stdout),
+/// [`Stderr`](io::Stderr)).
+///
+/// Classification: **Emulated**. There is no native console behind
+/// stdio by default (see [`super::console`] for the virtual
+/// console); the std slots are fd-table entries 0/1/2 that may or
+/// may not be backed by a native handle. Replacing a slot updates
+/// the fd table and the native std handle together, so portable
+/// stdio, `IsTerminal`, and native code that asks for the std
+/// handle all observe the same object afterwards. This mirrors the
+/// desktop `StdioExt::set_std_handle` in meaning, with the fd-table
+/// slot as the thing being replaced.
+#[stable(feature = "rust1", since = "1.0.0")]
+pub impl(self) trait StdioExt {
+    /// The borrowed native handle currently behind this std slot,
+    /// or null when the slot is synthetic (null device, pipe proxy,
+    /// no virtual console attached). Do not close it.
+    #[stable(feature = "rust1", since = "1.0.0")]
+    fn std_handle(&self) -> BorrowedHandle<'_>;
+
+    /// Replaces this std slot with a duplicate of `handle`.
+    ///
+    /// The caller keeps ownership of `handle`; the slot holds its
+    /// own duplicate, so closing the original afterwards does not
+    /// break stdio. Passing a null handle detaches the slot to the
+    /// null device: reads return end-of-file, writes are discarded,
+    /// and `IsTerminal` reports `false`. On error the slot is
+    /// unchanged. Note that already-created locks
+    /// (`StdinLock` and friends) write through the slot, so they
+    /// follow the replacement; buffered data not yet flushed is
+    /// flushed to the *new* slot on the next write, so flush before
+    /// replacing if ordering matters.
+    #[stable(feature = "rust1", since = "1.0.0")]
+    fn set_std_handle(&self, handle: BorrowedHandle<'_>) -> io::Result<()>;
+}
+
+macro_rules! impl_stdio_ext {
+    ($($t:ty => $which:expr),+ $(,)?) => {$(
+        #[stable(feature = "rust1", since = "1.0.0")]
+        impl StdioExt for $t {
+            fn std_handle(&self) -> BorrowedHandle<'_> {
+                // The handle is owned by the std slot; the borrow is
+                // tied to `&self`, and replacement through another
+                // handle object is the documented hazard of the
+                // desktop API as well.
+                unsafe { BorrowedHandle::borrow_raw(base::__wince_std_handle($which)) }
+            }
+
+            fn set_std_handle(&self, handle: BorrowedHandle<'_>) -> io::Result<()> {
+                let rc = unsafe { base::__wince_set_std_handle($which, handle.as_raw_handle()) };
+                if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+            }
+        }
+    )+};
+}
+
+impl_stdio_ext! {
+    io::Stdin => 0,
+    io::Stdout => 1,
+    io::Stderr => 2,
+}
+
+// Ancillary-data crossing: a descriptor received as `SCM_RIGHTS`
+// ancillary data (see `std::os::unix::net`) is an ordinary fd-table
+// descriptor, and a native handle/socket can be sent the same way by
+// first adopting it into the fd table. These conversions are that
+// crossing. Classification: **Emulated** (the sysroot duplicates the
+// native object into the receiving process when ancillary data is
+// sent; the conversions themselves are fd-table adoption/detach).
+//
+// The `From` impls panic when there is nothing to convert, matching
+// `IntoRawHandle`/`FromRawHandle`; the fallible helpers in
+// `super::net` return the input back instead.
+
+#[stable(feature = "io_safety", since = "1.63.0")]
+impl From<OwnedHandle> for OwnedFd {
+    /// Adopts the handle into the fd table, for example to send it
+    /// as ancillary data. Panics if the handle cannot be adopted;
+    /// on panic the handle is not closed.
+    fn from(handle: OwnedHandle) -> OwnedFd {
+        unsafe { OwnedFd::from_raw_fd(adopt_handle(handle.into_raw_handle())) }
+    }
+}
+
+#[stable(feature = "io_safety", since = "1.63.0")]
+impl From<OwnedFd> for OwnedHandle {
+    /// Detaches the native handle behind the descriptor, for
+    /// example one received as ancillary data. Panics if the
+    /// descriptor has no native handle behind it; check
+    /// `as_raw_handle()` for null first if that is a possibility.
+    fn from(fd: OwnedFd) -> OwnedHandle {
+        let handle = detach_handle(fd.as_raw_fd());
+        let _ = ManuallyDrop::new(fd).as_raw_fd();
+        OwnedHandle { handle }
+    }
+}
+
+#[stable(feature = "io_safety", since = "1.63.0")]
+impl From<OwnedSocket> for OwnedFd {
+    /// Adopts the socket into the fd table, for example to send it
+    /// as ancillary data. Panics if the socket cannot be adopted;
+    /// on panic the socket is not closed.
+    fn from(socket: OwnedSocket) -> OwnedFd {
+        unsafe { OwnedFd::from_raw_fd(adopt_socket(socket.into_raw_socket())) }
+    }
+}
+
+#[stable(feature = "io_safety", since = "1.63.0")]
+impl From<OwnedFd> for OwnedSocket {
+    /// Detaches the native socket behind the descriptor, for
+    /// example one received as ancillary data. Panics if the
+    /// descriptor has no native socket behind it; check
+    /// `as_raw_socket()` first if that is a possibility.
+    fn from(fd: OwnedFd) -> OwnedSocket {
+        let socket = detach_socket(fd.as_raw_fd());
+        let _ = ManuallyDrop::new(fd).as_raw_fd();
+        OwnedSocket { socket }
     }
 }

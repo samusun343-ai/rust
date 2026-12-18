@@ -60,6 +60,28 @@ impl Command {
     ) -> io::Result<(Process, StdioPipes)> {
         const CLOEXEC_MSG_FOOTER: [u8; 4] = *b"NOEX";
 
+        // Windows CE has no `fork`, so a `pre_exec` closure cannot
+        // run in the child. Running it in the parent under the
+        // `pre_exec` name would be a different, dangerous meaning
+        // (it may mutate process state expecting a throwaway child),
+        // so it is refused with the alternative named:
+        // `os::wince::process::CommandExt::pre_spawn` for parent-side
+        // setup, and the spawn attributes (cwd, env, stdio,
+        // identity, chroot, creation flags) for child state.
+        #[cfg(target_os = "wince")]
+        if !self.get_closures().is_empty() {
+            return Err(io::const_error!(
+                ErrorKind::Unsupported,
+                "pre_exec cannot run in the child without fork on wince; use os::wince::process::CommandExt::pre_spawn for parent-side setup",
+            ));
+        }
+
+        #[cfg(target_os = "wince")]
+        let envp = match self.capture_env_block()? {
+            Some(block) => Some(block),
+            None => self.capture_env(),
+        };
+        #[cfg(not(target_os = "wince"))]
         let envp = self.capture_env();
 
         if self.saw_nul() {
@@ -68,6 +90,13 @@ impl Command {
                 "nul byte found in provided data",
             ));
         }
+
+        // Parent-side hooks run before pipes are created, so they
+        // can prepare files the child will be redirected to. They
+        // run once per `spawn` call, including a call that then
+        // fails to spawn.
+        #[cfg(target_os = "wince")]
+        self.run_pre_spawn()?;
 
         let (ours, theirs) = self.setup_io(default, needs_stdin)?;
 
@@ -229,6 +258,13 @@ impl Command {
     }
 
     pub fn exec(&mut self, default: Stdio) -> io::Error {
+        #[cfg(target_os = "wince")]
+        let envp = match self.capture_env_block() {
+            Ok(Some(block)) => Some(block),
+            Ok(None) => self.capture_env(),
+            Err(err) => return err,
+        };
+        #[cfg(not(target_os = "wince"))]
         let envp = self.capture_env();
 
         if self.saw_nul() {
@@ -470,6 +506,13 @@ impl Command {
         use crate::sys::helpers::COpaque;
         use crate::sys::{self, cvt_nz, on_broken_pipe_used};
 
+        // On Windows CE there is no fork path to fall back to, so
+        // the options that bail out elsewhere are handled here:
+        // identity options are validated against the single-user
+        // identity (below), `chroot` becomes a spawn attribute, and
+        // `pre_exec` closures were already refused in `spawn` with
+        // the `pre_spawn` alternative named.
+        #[cfg(not(target_os = "wince"))]
         if self.get_gid().is_some()
             || self.get_uid().is_some()
             || (self.env_saw_path() && !self.program_is_path())
@@ -478,6 +521,13 @@ impl Command {
             || self.get_chroot().is_some()
         {
             return Ok(None);
+        }
+        #[cfg(target_os = "wince")]
+        {
+            if self.env_saw_path() && !self.program_is_path() {
+                return Ok(None);
+            }
+            self.validate_wince_identity()?;
         }
 
         cfg_select! {
@@ -797,6 +847,55 @@ impl Command {
                 ))?;
             }
 
+            // The remaining native spawn options follow the same
+            // base-contract shape: a spawn-attribute setter that
+            // returns an errno value directly, validating its input
+            // (unknown show-window values, a desktop other than the
+            // single desktop, a chroot directory that does not
+            // exist are errors, never silently dropped).
+            #[cfg(target_os = "wince")]
+            {
+                unsafe extern "C" {
+                    fn __wince_posix_spawnattr_set_show_window(
+                        attr: *mut libc::posix_spawnattr_t,
+                        cmd_show: u16,
+                    ) -> libc::c_int;
+                    fn __wince_posix_spawnattr_set_desktop(
+                        attr: *mut libc::posix_spawnattr_t,
+                        desktop: *const libc::c_char,
+                    ) -> libc::c_int;
+                    fn __wince_posix_spawnattr_set_chroot(
+                        attr: *mut libc::posix_spawnattr_t,
+                        dir: *const libc::c_char,
+                    ) -> libc::c_int;
+                    fn __wince_posix_spawnattr_set_arg_quoting(
+                        attr: *mut libc::posix_spawnattr_t,
+                        modes: *const u8,
+                        len: usize,
+                    ) -> libc::c_int;
+                }
+                if let Some(cmd_show) = self.get_show_window() {
+                    cvt_nz(__wince_posix_spawnattr_set_show_window(attrs.0.get(), cmd_show))?;
+                }
+                if let Some(desktop) = self.get_desktop() {
+                    cvt_nz(__wince_posix_spawnattr_set_desktop(attrs.0.get(), desktop.as_ptr()))?;
+                }
+                if let Some(chroot) = self.get_chroot() {
+                    // Emulated root prefix for the child, inherited
+                    // from the parent's prefix when unset; see
+                    // `sys::fs::chroot` for the boundary.
+                    cvt_nz(__wince_posix_spawnattr_set_chroot(attrs.0.get(), chroot.as_ptr()))?;
+                }
+                let arg_modes = self.get_arg_modes();
+                if arg_modes.iter().any(|&mode| mode != 0) {
+                    cvt_nz(__wince_posix_spawnattr_set_arg_quoting(
+                        attrs.0.get(),
+                        arg_modes.as_ptr(),
+                        arg_modes.len(),
+                    ))?;
+                }
+            }
+
             cvt_nz(libc::posix_spawnattr_setflags(attrs.0.get(), flags as _))?;
 
             // Make sure we synchronize access to the global `environ` resource
@@ -981,6 +1080,71 @@ impl Command {
     }
 }
 
+#[cfg(target_os = "wince")]
+impl Command {
+    /// Validates `uid`/`gid`/`groups` against the single-user
+    /// identity. Classification: **Conditional**. There is exactly
+    /// one identity on this target; requesting it (the common case
+    /// for portable code that sets the ids it already has) spawns
+    /// normally, and requesting any other identity is a permission
+    /// error, not a silent no-op and not a fabricated user. The
+    /// current identity comes from the sysroot base contract
+    /// `__wince_current_identity`, which reports the uid, gid, and
+    /// supplementary groups the POSIX layer presents.
+    fn validate_wince_identity(&self) -> io::Result<()> {
+        if self.get_uid().is_none() && self.get_gid().is_none() && self.get_groups().is_none() {
+            return Ok(());
+        }
+        unsafe extern "C" {
+            fn __wince_current_identity(
+                uid: *mut u32,
+                gid: *mut u32,
+                groups: *mut u32,
+                capacity: usize,
+            ) -> c_int;
+        }
+        let mut uid = 0u32;
+        let mut gid = 0u32;
+        let mut groups = [0u32; 64];
+        let count = unsafe {
+            __wince_current_identity(&mut uid, &mut gid, groups.as_mut_ptr(), groups.len())
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let current_groups = &groups[..(count as usize).min(groups.len())];
+        let denied = |what: &str| {
+            io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "{what} requests an identity other than the single wince user (uid {uid}, gid {gid}); there is no other identity to switch to"
+                ),
+            )
+        };
+        if let Some(requested) = self.get_uid() {
+            if requested as u32 != uid {
+                return Err(denied("uid"));
+            }
+        }
+        if let Some(requested) = self.get_gid() {
+            if requested as u32 != gid {
+                return Err(denied("gid"));
+            }
+        }
+        if let Some(requested) = self.get_groups() {
+            // Supplementary groups must be exactly the current set
+            // (order and duplicates do not matter). Dropping or
+            // adding a group would claim a different identity.
+            let same = requested.iter().all(|g| current_groups.contains(&(*g as u32)))
+                && current_groups.iter().all(|g| requested.iter().any(|r| *r as u32 == *g));
+            if !same {
+                return Err(denied("groups"));
+            }
+        }
+        Ok(())
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Processes
 ////////////////////////////////////////////////////////////////////////////////
@@ -1067,8 +1231,9 @@ impl Process {
         }
         let mut status = 0 as c_int;
         cvt_r(|| unsafe { libc::waitpid(self.pid, &mut status, 0) })?;
-        self.status = Some(ExitStatus::new(status));
-        Ok(ExitStatus::new(status))
+        let status = ExitStatus::from_wait(self.pid, status);
+        self.status = Some(status);
+        Ok(status)
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -1088,8 +1253,9 @@ impl Process {
         if pid == 0 {
             Ok(None)
         } else {
-            self.status = Some(ExitStatus::new(status));
-            Ok(Some(ExitStatus::new(status)))
+            let status = ExitStatus::from_wait(self.pid, status);
+            self.status = Some(status);
+            Ok(Some(status))
         }
     }
 }
@@ -1099,17 +1265,94 @@ impl Process {
 // This is not actually an "exit status" in Unix terminology.  Rather, it is a "wait status".
 // See the discussion in comments and doc comments for `std::process::ExitStatus`.
 #[derive(PartialEq, Eq, Clone, Copy, Default)]
-pub struct ExitStatus(c_int);
+pub struct ExitStatus(
+    c_int,
+    // Windows CE native exit code (`GetExitCodeProcess` value),
+    // captured at wait time. The wait status above only carries an
+    // 8-bit exit byte; the native code is the full 32-bit value and
+    // is not reconstructed from the truncated byte. `None` when the
+    // status was built from a raw wait status, when the child was
+    // terminated by a signal with no native termination code, or
+    // when the spawn layer no longer holds the code.
+    #[cfg(target_os = "wince")]
+    Option<u32>,
+);
 
 impl fmt::Debug for ExitStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("unix_wait_status").field(&self.0).finish()
+        let mut debug = f.debug_tuple("unix_wait_status");
+        debug.field(&self.0);
+        #[cfg(target_os = "wince")]
+        debug.field(&self.1);
+        debug.finish()
     }
 }
 
 impl ExitStatus {
     pub fn new(status: c_int) -> ExitStatus {
-        ExitStatus(status)
+        ExitStatus(
+            status,
+            #[cfg(target_os = "wince")]
+            None,
+        )
+    }
+
+    /// Builds a status from a `waitpid` result, capturing the
+    /// native exit code on Windows CE.
+    ///
+    /// Sysroot base contract: `__wince_child_native_exit_code`
+    /// reports the native exit code of a spawned child by its
+    /// synthetic pid, returning 0 and writing the code, or -1 with
+    /// `errno` set when the child has not exited, is unknown, or
+    /// was terminated without a native code. The code remains
+    /// available after `waitpid` reaps the child (until the pid is
+    /// reused or the handle is detached), which is what makes
+    /// capturing it here, after the wait, sound. The wait status
+    /// exit byte the POSIX layer reports is the low byte of the
+    /// native code, except that a nonzero code whose low byte is 0
+    /// is reported as 0xff, so zero/nonzero is never lost.
+    pub fn from_wait(pid: pid_t, status: c_int) -> ExitStatus {
+        #[cfg(target_os = "wince")]
+        {
+            unsafe extern "C" {
+                fn __wince_child_native_exit_code(pid: c_int, code: *mut u32) -> c_int;
+            }
+            let mut code = 0u32;
+            let native = if unsafe { __wince_child_native_exit_code(pid as c_int, &mut code) } == 0
+            {
+                Some(code)
+            } else {
+                None
+            };
+            ExitStatus(status, native)
+        }
+        #[cfg(not(target_os = "wince"))]
+        {
+            let _ = pid;
+            ExitStatus::new(status)
+        }
+    }
+
+    /// The native exit code captured at wait time, if any.
+    #[cfg(target_os = "wince")]
+    pub fn native_code(&self) -> Option<u32> {
+        self.1
+    }
+
+    /// Builds a status from a native exit code, using the same
+    /// wait-status encoding the POSIX layer reports (low byte,
+    /// with a nonzero code whose low byte is 0 reported as 0xff),
+    /// and retaining the full native code.
+    #[cfg(target_os = "wince")]
+    pub fn from_native_code(code: u32) -> ExitStatus {
+        let byte = if code == 0 {
+            0
+        } else if code & 0xff == 0 {
+            0xff
+        } else {
+            code & 0xff
+        };
+        ExitStatus(((byte as c_int) << 8), Some(code))
     }
 
     #[cfg(target_os = "linux")]
@@ -1170,7 +1413,7 @@ impl ExitStatus {
 /// Converts a raw `c_int` to a type-safe `ExitStatus` by wrapping it without copying.
 impl From<c_int> for ExitStatus {
     fn from(a: c_int) -> ExitStatus {
-        ExitStatus(a)
+        ExitStatus::new(a)
     }
 }
 
@@ -1304,7 +1547,7 @@ pub struct ExitStatusError(NonZero<c_int>);
 
 impl Into<ExitStatus> for ExitStatusError {
     fn into(self) -> ExitStatus {
-        ExitStatus(self.0.into())
+        ExitStatus::new(self.0.into())
     }
 }
 
@@ -1316,7 +1559,7 @@ impl fmt::Debug for ExitStatusError {
 
 impl ExitStatusError {
     pub fn code(self) -> Option<NonZero<i32>> {
-        ExitStatus(self.0.into()).code().map(|st| st.try_into().unwrap())
+        ExitStatus::new(self.0.into()).code().map(|st| st.try_into().unwrap())
     }
 }
 

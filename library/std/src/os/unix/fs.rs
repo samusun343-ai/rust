@@ -1223,6 +1223,10 @@ pub fn lchown<P: AsRef<Path>>(dir: P, uid: Option<u32>, gid: Option<u32>) -> io:
 ///     Ok(())
 /// }
 /// ```
+#[cfg_attr(
+    target_os = "wince",
+    doc = "On Windows CE this is Emulated: a per-process root prefix in the POSIX layer. Absolute POSIX paths in this process (and children spawned afterwards) resolve under the new root; native paths passed directly to coredll are not rewritten."
+)]
 #[stable(feature = "unix_chroot", since = "1.56.0")]
 #[cfg(not(target_os = "fuchsia"))]
 pub fn chroot<P: AsRef<Path>>(dir: P) -> io::Result<()> {
@@ -1261,6 +1265,10 @@ pub fn chroot<P: AsRef<Path>>(dir: P) -> io::Result<()> {
 /// # Ok(())
 /// # }
 /// ```
+#[cfg_attr(
+    target_os = "wince",
+    doc = "On Windows CE this is Emulated: the FIFO node is backed by a named pipe / loopback channel in the POSIX layer, with the usual blocking open and ordered data semantics."
+)]
 #[unstable(feature = "unix_mkfifo", issue = "139324")]
 pub fn mkfifo<P: AsRef<Path>>(path: P, permissions: Permissions) -> io::Result<()> {
     sys::fs::mkfifo(path.as_ref(), permissions.mode())

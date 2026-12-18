@@ -241,8 +241,48 @@ cfg_has_statx! {{
     #[derive(Clone)]
     pub struct FileAttr {
         stat: stat64,
+        // Windows CE native metadata captured together with the
+        // `stat` result (see `NativeFileAttr`). `None` only for a
+        // `FileAttr` that did not come from a stat entry point.
+        #[cfg(target_os = "wince")]
+        native: Option<NativeFileAttr>,
     }
 }}
+
+/// Windows CE native file metadata, captured at stat time.
+///
+/// Sysroot base contract: `__wince_stat_ex` / `__wince_fstat_ex`
+/// fill a `stat64` (exactly as `stat`/`fstat` would) and this
+/// struct in one query, returning 0 or -1 with `errno` set.
+/// `attributes` is the native `FILE_ATTRIBUTE_*` mask, the three
+/// tick counts are `FILETIME` values (100 ns since 1601-01-01, 0 =
+/// not recorded), and `file_size` is the native 64-bit size. For
+/// synthetic objects (null device, pipe proxy, directory) the
+/// sysroot reports the attributes/times it synthesizes for the
+/// POSIX layer, so the values are the same ones native code would
+/// observe; it does not fail a stat that the POSIX layer can answer.
+#[cfg(target_os = "wince")]
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct NativeFileAttr {
+    pub attributes: u32,
+    pub reserved: u32,
+    pub creation_ticks: u64,
+    pub access_ticks: u64,
+    pub write_ticks: u64,
+    pub file_size: u64,
+}
+
+#[cfg(target_os = "wince")]
+unsafe extern "C" {
+    fn __wince_stat_ex(
+        path: *const libc::c_char,
+        follow: c_int,
+        stat: *mut stat64,
+        native: *mut NativeFileAttr,
+    ) -> c_int;
+    fn __wince_fstat_ex(fd: c_int, stat: *mut stat64, native: *mut NativeFileAttr) -> c_int;
+}
 
 // all DirEntry's will have a reference to this struct
 struct InnerReadDir {
@@ -435,12 +475,41 @@ pub struct OpenOptions {
     share_mode: Option<u32>,
     #[cfg(target_os = "wince")]
     attributes: u32,
+    // Native desired-access mask (`GENERIC_*` / specific rights),
+    // native `FILE_FLAG_*` mask, and security QoS flags, as set
+    // through `os::wince::fs::OpenOptionsExt`. Each is `None` when
+    // unset; presence of any of them routes the open through the
+    // `__wince_open_ex` base contract, which validates and
+    // translates them (unknown bits are an error, never dropped).
+    #[cfg(target_os = "wince")]
+    access_mode: Option<u32>,
+    #[cfg(target_os = "wince")]
+    wince_custom_flags: Option<u32>,
+    #[cfg(target_os = "wince")]
+    security_qos_flags: Option<u32>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct FilePermissions {
     mode: mode_t,
+    // Windows CE native `FILE_ATTRIBUTE_*` mask, when this value
+    // came from metadata or was set through the native extension
+    // trait. `None` means "mode only": applying it changes the mode
+    // (and thereby the read-only attribute) and leaves other
+    // attributes alone. Equality is mode-only on every target, as
+    // before; the attribute mask is not part of `Permissions`
+    // identity.
+    #[cfg(target_os = "wince")]
+    attributes: Option<u32>,
 }
+
+impl PartialEq for FilePermissions {
+    fn eq(&self, other: &Self) -> bool {
+        self.mode == other.mode
+    }
+}
+
+impl Eq for FilePermissions {}
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FileTimes {
@@ -513,17 +582,36 @@ cfg_has_statx! {{
 } else {
     impl FileAttr {
         fn from_stat64(stat: stat64) -> Self {
-            Self { stat }
+            Self {
+                stat,
+                #[cfg(target_os = "wince")]
+                native: None,
+            }
+        }
+
+        #[cfg(target_os = "wince")]
+        fn from_stat64_native(stat: stat64, native: NativeFileAttr) -> Self {
+            Self { stat, native: Some(native) }
         }
     }
 }}
 
 impl FileAttr {
+    /// The native metadata captured with this stat, if any.
+    #[cfg(target_os = "wince")]
+    pub fn native(&self) -> Option<NativeFileAttr> {
+        self.native
+    }
+
     pub fn size(&self) -> u64 {
         self.stat.st_size as u64
     }
     pub fn perm(&self) -> FilePermissions {
-        FilePermissions { mode: (self.stat.st_mode as mode_t) }
+        FilePermissions {
+            mode: (self.stat.st_mode as mode_t),
+            #[cfg(target_os = "wince")]
+            attributes: self.native.map(|n| n.attributes),
+        }
     }
 
     pub fn file_type(&self) -> FileType {
@@ -664,12 +752,39 @@ impl FileAttr {
         SystemTime::new(self.stat.st_birthtime as i64, self.stat.st_birthtime_nsec as i64)
     }
 
+    // Windows CE: the native creation time captured at stat time.
+    // Classification: Native, Conditional on the filesystem having
+    // recorded one: a tick count of 0 is how the filesystem reports
+    // "not recorded", and that is an error here rather than a
+    // fabricated epoch time (the same shape as a missing statx
+    // btime). It is never silently the modification time.
+    #[cfg(target_os = "wince")]
+    pub fn created(&self) -> io::Result<SystemTime> {
+        match self.native {
+            Some(native) if native.creation_ticks != 0 => {
+                // FILETIME ticks to Unix time, mirroring
+                // `os::wince::time::SystemTimeExt::from_filetime_ticks`
+                // without depending on the public trait here.
+                const TICKS_PER_SEC: u64 = 10_000_000;
+                const EPOCH_OFFSET_SECS: u64 = 11_644_473_600;
+                let secs = native.creation_ticks / TICKS_PER_SEC;
+                let nanos = ((native.creation_ticks % TICKS_PER_SEC) * 100) as i64;
+                SystemTime::new(secs as i64 - EPOCH_OFFSET_SECS as i64, nanos)
+            }
+            _ => Err(io::const_error!(
+                io::ErrorKind::Unsupported,
+                "creation time is not recorded for this file",
+            )),
+        }
+    }
+
     #[cfg(not(any(
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "vita",
         target_vendor = "apple",
         target_os = "cygwin",
+        target_os = "wince",
     )))]
     pub fn created(&self) -> io::Result<SystemTime> {
         cfg_has_statx! {
@@ -733,6 +848,46 @@ impl FilePermissions {
             // add write permission for all classes; equivalent to `chmod a+w <file>`
             self.mode |= 0o222;
         }
+        // Keep a captured native attribute mask consistent with the
+        // mode: FILE_ATTRIBUTE_READONLY is 0x1.
+        #[cfg(target_os = "wince")]
+        if let Some(attributes) = &mut self.attributes {
+            if readonly {
+                *attributes |= 0x1;
+            } else {
+                *attributes &= !0x1;
+            }
+        }
+    }
+
+    /// The native attribute mask carried by this value, if any.
+    #[cfg(target_os = "wince")]
+    pub fn file_attributes(&self) -> Option<u32> {
+        self.attributes
+    }
+
+    /// Sets the native attribute mask to apply with this value, and
+    /// mirrors its read-only bit into the mode so the portable and
+    /// native views cannot disagree.
+    #[cfg(target_os = "wince")]
+    pub fn set_file_attributes(&mut self, attributes: u32) {
+        self.attributes = Some(attributes);
+        if attributes & 0x1 != 0 {
+            self.mode &= !0o222;
+        } else {
+            self.mode |= 0o222;
+        }
+    }
+
+    /// A permissions value carrying only a native attribute mask.
+    /// The mode is the ordinary file mode with the write bits
+    /// removed iff the read-only attribute is set; other attributes
+    /// have no mode meaning and are carried as-is.
+    #[cfg(target_os = "wince")]
+    pub fn from_file_attributes(attributes: u32) -> FilePermissions {
+        let mut perm = FilePermissions { mode: 0o666 as mode_t, attributes: None };
+        perm.set_file_attributes(attributes);
+        perm
     }
     #[cfg(not(target_os = "wasi"))]
     pub fn mode(&self) -> u32 {
@@ -784,14 +939,26 @@ impl fmt::Debug for FileType {
 
 impl FromInner<u32> for FilePermissions {
     fn from_inner(mode: u32) -> FilePermissions {
-        FilePermissions { mode: mode as mode_t }
+        FilePermissions {
+            mode: mode as mode_t,
+            #[cfg(target_os = "wince")]
+            attributes: None,
+        }
     }
 }
 
 impl fmt::Debug for FilePermissions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let FilePermissions { mode } = self;
-        f.debug_struct("FilePermissions").field("mode", &Mode(*mode)).finish()
+        let FilePermissions {
+            mode,
+            #[cfg(target_os = "wince")]
+            attributes,
+        } = self;
+        let mut debug = f.debug_struct("FilePermissions");
+        debug.field("mode", &Mode(*mode));
+        #[cfg(target_os = "wince")]
+        debug.field("attributes", attributes);
+        debug.finish()
     }
 }
 
@@ -1135,6 +1302,12 @@ impl OpenOptions {
             share_mode: None,
             #[cfg(target_os = "wince")]
             attributes: 0,
+            #[cfg(target_os = "wince")]
+            access_mode: None,
+            #[cfg(target_os = "wince")]
+            wince_custom_flags: None,
+            #[cfg(target_os = "wince")]
+            security_qos_flags: None,
         }
     }
 
@@ -1168,6 +1341,18 @@ impl OpenOptions {
     pub fn attributes(&mut self, attributes: u32) {
         self.attributes = attributes;
     }
+    #[cfg(target_os = "wince")]
+    pub fn access_mode(&mut self, access_mode: u32) {
+        self.access_mode = Some(access_mode);
+    }
+    #[cfg(target_os = "wince")]
+    pub fn wince_custom_flags(&mut self, flags: u32) {
+        self.wince_custom_flags = Some(flags);
+    }
+    #[cfg(target_os = "wince")]
+    pub fn security_qos_flags(&mut self, flags: u32) {
+        self.security_qos_flags = Some(flags);
+    }
     #[cfg(not(target_os = "wasi"))]
     pub fn mode(&mut self, mode: u32) {
         self.mode = mode as mode_t;
@@ -1199,6 +1384,20 @@ impl OpenOptions {
     }
 
     fn get_creation_mode(&self) -> io::Result<c_int> {
+        // With a native access mask set, whether creation/truncation
+        // is permitted is decided by that mask in the sysroot open
+        // contract, not by the portable write/append booleans it
+        // overrides.
+        #[cfg(target_os = "wince")]
+        if self.access_mode.is_some() {
+            return Ok(match (self.create, self.truncate, self.create_new) {
+                (false, false, false) => 0,
+                (true, false, false) => libc::O_CREAT,
+                (false, true, false) => libc::O_TRUNC,
+                (true, true, false) => libc::O_CREAT | libc::O_TRUNC,
+                (_, _, true) => libc::O_CREAT | libc::O_EXCL,
+            });
+        }
         match (self.write, self.append) {
             (true, false) => {}
             (false, false) => {
@@ -1244,6 +1443,12 @@ impl fmt::Debug for OpenOptions {
             share_mode,
             #[cfg(target_os = "wince")]
             attributes,
+            #[cfg(target_os = "wince")]
+            access_mode,
+            #[cfg(target_os = "wince")]
+            wince_custom_flags,
+            #[cfg(target_os = "wince")]
+            security_qos_flags,
         } = self;
         let mut debug = f.debug_struct("OpenOptions");
         debug
@@ -1256,7 +1461,12 @@ impl fmt::Debug for OpenOptions {
             .field("custom_flags", custom_flags)
             .field("mode", &Mode(*mode));
         #[cfg(target_os = "wince")]
-        debug.field("share_mode", share_mode).field("attributes", attributes);
+        debug
+            .field("share_mode", share_mode)
+            .field("attributes", attributes)
+            .field("access_mode", access_mode)
+            .field("wince_custom_flags", wince_custom_flags)
+            .field("security_qos_flags", security_qos_flags);
         debug.finish()
     }
 }
@@ -1267,8 +1477,16 @@ impl File {
     }
 
     pub fn open_c(path: &CStr, opts: &OpenOptions) -> io::Result<File> {
+        // A native access mask overrides the portable
+        // read/write/append booleans (desktop `access_mode`
+        // semantics); the POSIX access bits are then derived by the
+        // sysroot from the mask, so none are passed here.
+        #[cfg(target_os = "wince")]
+        let access_flags = if opts.access_mode.is_some() { 0 } else { opts.get_access_mode()? };
+        #[cfg(not(target_os = "wince"))]
+        let access_flags = opts.get_access_mode()?;
         let flags = libc::O_CLOEXEC
-            | opts.get_access_mode()?
+            | access_flags
             | opts.get_creation_mode()?
             | (opts.custom_flags as c_int & !libc::O_ACCMODE);
         // The third argument of `open64` is documented to have type `mode_t`. On
@@ -1276,7 +1494,68 @@ impl File {
         // However, since this is a variadic function, C integer promotion rules mean that on
         // the ABI level, this still gets passed as `c_int` (aka `u32` on Unix platforms).
         #[cfg(target_os = "wince")]
-        let fd = if opts.share_mode.is_some() || opts.attributes != 0 {
+        let fd = if opts.access_mode.is_some()
+            || opts.wince_custom_flags.is_some()
+            || opts.security_qos_flags.is_some()
+        {
+            // Sysroot base contract: like `__wince_open`, plus the
+            // native desired-access mask, `FILE_FLAG_*` mask, and
+            // security QoS flags. `present` says which fields are
+            // set (1 = share_mode, 2 = attributes, 4 = access_mode,
+            // 8 = custom_flags, 16 = security_qos_flags); unset
+            // fields are ignored. The sysroot validates every set
+            // field against what Windows CE and the single-user
+            // identity model can honor — unknown or unhonorable bits
+            // (for example impersonation QoS, or an access mask with
+            // no read/write/append meaning combined with creation)
+            // are an error with `errno` set, never silently dropped
+            // or approximated. When `access_mode` is present it
+            // overrides the POSIX access bits in `flags`.
+            #[repr(C)]
+            struct WinceOpenEx {
+                share_mode: c_int,
+                attributes: u32,
+                access_mode: u32,
+                custom_flags: u32,
+                security_qos_flags: u32,
+                present: u32,
+            }
+            unsafe extern "C" {
+                fn __wince_open_ex(
+                    path: *const libc::c_char,
+                    flags: c_int,
+                    mode: c_int,
+                    options: *const WinceOpenEx,
+                ) -> c_int;
+            }
+            let mut present = 0u32;
+            if opts.share_mode.is_some() {
+                present |= 1;
+            }
+            if opts.attributes != 0 {
+                present |= 2;
+            }
+            if opts.access_mode.is_some() {
+                present |= 4;
+            }
+            if opts.wince_custom_flags.is_some() {
+                present |= 8;
+            }
+            if opts.security_qos_flags.is_some() {
+                present |= 16;
+            }
+            let options = WinceOpenEx {
+                share_mode: opts.share_mode.map_or(-1, |m| m as c_int),
+                attributes: opts.attributes,
+                access_mode: opts.access_mode.unwrap_or(0),
+                custom_flags: opts.wince_custom_flags.unwrap_or(0),
+                security_qos_flags: opts.security_qos_flags.unwrap_or(0),
+                present,
+            };
+            cvt_r(|| unsafe {
+                __wince_open_ex(path.as_ptr(), flags, opts.mode as c_int, &options)
+            })?
+        } else if opts.share_mode.is_some() || opts.attributes != 0 {
             // Sysroot base contract: like `open`, but the native share
             // mode and file attributes are honored instead of the
             // POSIX layer defaults. `share_mode` is the native
@@ -1326,8 +1605,17 @@ impl File {
         }
 
         let mut stat: stat64 = unsafe { mem::zeroed() };
-        cvt(unsafe { fstat64(fd, &mut stat) })?;
-        Ok(FileAttr::from_stat64(stat))
+        #[cfg(target_os = "wince")]
+        {
+            let mut native = NativeFileAttr::default();
+            cvt(unsafe { __wince_fstat_ex(fd, &mut stat, &mut native) })?;
+            return Ok(FileAttr::from_stat64_native(stat, native));
+        }
+        #[cfg(not(target_os = "wince"))]
+        {
+            cvt(unsafe { fstat64(fd, &mut stat) })?;
+            Ok(FileAttr::from_stat64(stat))
+        }
     }
 
     pub fn fsync(&self) -> io::Result<()> {
@@ -1623,6 +1911,19 @@ impl File {
 
     pub fn set_permissions(&self, perm: FilePermissions) -> io::Result<()> {
         cvt_r(|| unsafe { libc::fchmod(self.as_raw_fd(), perm.mode) })?;
+        // A carried native attribute mask is applied as well, so
+        // setting permissions obtained from metadata (or built with
+        // `PermissionsExt::from_file_attributes`) does not silently
+        // drop the non-read-only attributes. Unknown/unsettable
+        // attribute bits are an error from the sysroot contract,
+        // never dropped.
+        #[cfg(target_os = "wince")]
+        if let Some(attributes) = perm.attributes {
+            unsafe extern "C" {
+                fn __wince_fset_file_attributes(fd: c_int, attributes: u32) -> c_int;
+            }
+            cvt_r(|| unsafe { __wince_fset_file_attributes(self.as_raw_fd(), attributes) })?;
+        }
         Ok(())
     }
 
@@ -1958,7 +2259,15 @@ pub fn rename(old: &CStr, new: &CStr) -> io::Result<()> {
 }
 
 pub fn set_perm(p: &CStr, perm: FilePermissions) -> io::Result<()> {
-    cvt_r(|| unsafe { libc::chmod(p.as_ptr(), perm.mode) }).map(|_| ())
+    cvt_r(|| unsafe { libc::chmod(p.as_ptr(), perm.mode) })?;
+    #[cfg(target_os = "wince")]
+    if let Some(attributes) = perm.attributes {
+        unsafe extern "C" {
+            fn __wince_set_file_attributes(path: *const libc::c_char, attributes: u32) -> c_int;
+        }
+        cvt_r(|| unsafe { __wince_set_file_attributes(p.as_ptr(), attributes) })?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "vxworks")]
@@ -2091,6 +2400,35 @@ pub fn symlink(original: &CStr, link: &CStr) -> io::Result<()> {
     cvt(unsafe { libc::symlink(original.as_ptr(), link.as_ptr()) }).map(|_| ())
 }
 
+/// Windows CE file/directory symlink creation.
+///
+/// Sysroot base contract: `__wince_symlink` creates a link at
+/// `link` pointing to `original` (stored verbatim, relative links
+/// stay relative), recording whether the target is a directory,
+/// which the native link representation needs at creation time.
+/// Returns 0, or -1 with `errno` set (`EEXIST` if `link` exists).
+/// The resulting link is followed by path resolution, reported by
+/// `lstat` as a symlink, and read back by `readlink` with the
+/// stored target, exactly like a POSIX symlink; the directory flag
+/// does not change those semantics, it only records the target kind
+/// the caller declared.
+#[cfg(target_os = "wince")]
+pub fn symlink_wince(original: &Path, link: &Path, is_dir: bool) -> io::Result<()> {
+    unsafe extern "C" {
+        fn __wince_symlink(
+            original: *const libc::c_char,
+            link: *const libc::c_char,
+            is_dir: c_int,
+        ) -> c_int;
+    }
+    run_path_with_cstr(original, &|original| {
+        run_path_with_cstr(link, &|link| {
+            cvt(unsafe { __wince_symlink(original.as_ptr(), link.as_ptr(), is_dir as c_int) })
+                .map(|_| ())
+        })
+    })
+}
+
 pub fn link(original: &CStr, link: &CStr) -> io::Result<()> {
     cfg_select! {
         any(
@@ -2133,8 +2471,17 @@ pub fn stat(p: &CStr) -> io::Result<FileAttr> {
     }
 
     let mut stat: stat64 = unsafe { mem::zeroed() };
-    cvt(unsafe { stat64(p.as_ptr(), &mut stat) })?;
-    Ok(FileAttr::from_stat64(stat))
+    #[cfg(target_os = "wince")]
+    {
+        let mut native = NativeFileAttr::default();
+        cvt(unsafe { __wince_stat_ex(p.as_ptr(), 1, &mut stat, &mut native) })?;
+        return Ok(FileAttr::from_stat64_native(stat, native));
+    }
+    #[cfg(not(target_os = "wince"))]
+    {
+        cvt(unsafe { stat64(p.as_ptr(), &mut stat) })?;
+        Ok(FileAttr::from_stat64(stat))
+    }
 }
 
 pub fn lstat(p: &CStr) -> io::Result<FileAttr> {
@@ -2150,8 +2497,17 @@ pub fn lstat(p: &CStr) -> io::Result<FileAttr> {
     }
 
     let mut stat: stat64 = unsafe { mem::zeroed() };
-    cvt(unsafe { lstat64(p.as_ptr(), &mut stat) })?;
-    Ok(FileAttr::from_stat64(stat))
+    #[cfg(target_os = "wince")]
+    {
+        let mut native = NativeFileAttr::default();
+        cvt(unsafe { __wince_stat_ex(p.as_ptr(), 0, &mut stat, &mut native) })?;
+        return Ok(FileAttr::from_stat64_native(stat, native));
+    }
+    #[cfg(not(target_os = "wince"))]
+    {
+        cvt(unsafe { lstat64(p.as_ptr(), &mut stat) })?;
+        Ok(FileAttr::from_stat64(stat))
+    }
 }
 
 pub fn canonicalize(path: &CStr) -> io::Result<PathBuf> {
@@ -2480,16 +2836,49 @@ pub fn chroot(dir: &Path) -> io::Result<()> {
     run_path_with_cstr(dir, &|dir| cvt(unsafe { libc::chroot(dir.as_ptr()) }).map(|_| ()))
 }
 
-#[cfg(any(target_os = "vxworks", target_os = "wince"))]
+/// Windows CE `chroot`: classification **Emulated**. There is no
+/// native per-process root, so the sysroot POSIX layer keeps a
+/// per-process root prefix: after a successful call, absolute POSIX
+/// paths in this process (and in children spawned afterwards, which
+/// inherit the prefix) resolve under `dir`, and `..` at the root
+/// stays at the root. Native paths handed directly to coredll
+/// through generated bindings are *not* rewritten; the emulation
+/// boundary is the POSIX layer, and that is stated rather than
+/// papered over. `dir` must exist and be a directory. The current
+/// directory is not changed by this call (the portable wrapper's
+/// documented behavior); callers normally `set_current_dir("/")`
+/// afterwards. Returns -1 with `errno` set on failure, leaving the
+/// previous root in place.
+#[cfg(target_os = "wince")]
+pub fn chroot(dir: &Path) -> io::Result<()> {
+    unsafe extern "C" {
+        fn __wince_chroot(dir: *const libc::c_char) -> c_int;
+    }
+    run_path_with_cstr(dir, &|dir| cvt(unsafe { __wince_chroot(dir.as_ptr()) }).map(|_| ()))
+}
+
+#[cfg(target_os = "vxworks")]
 pub fn chroot(dir: &Path) -> io::Result<()> {
     let _ = dir;
     Err(io::const_error!(io::ErrorKind::Unsupported, "chroot not supported on this platform"))
 }
 
+/// Windows CE `mkfifo`: classification **Emulated**. The sysroot
+/// creates a FIFO node at `path` (backed by a named pipe / loopback
+/// channel in the POSIX layer) with the given mode bits: opening it
+/// for reading blocks until a writer opens it and vice versa
+/// (unless `O_NONBLOCK`), data written is read in order by the
+/// reader, `stat` reports a FIFO, and `unlink` removes the node
+/// without disturbing already-open ends. Returns -1 with `errno`
+/// set on failure (`EEXIST` if `path` exists).
 #[cfg(target_os = "wince")]
 pub fn mkfifo(path: &Path, mode: u32) -> io::Result<()> {
-    let _ = (path, mode);
-    Err(io::const_error!(io::ErrorKind::Unsupported, "mkfifo not supported on wince"))
+    unsafe extern "C" {
+        fn __wince_mkfifo(path: *const libc::c_char, mode: u32) -> c_int;
+    }
+    run_path_with_cstr(path, &|path| {
+        cvt(unsafe { __wince_mkfifo(path.as_ptr(), mode) }).map(|_| ())
+    })
 }
 
 #[cfg(not(any(target_os = "wasi", target_os = "wince")))]
