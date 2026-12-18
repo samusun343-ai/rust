@@ -357,54 +357,58 @@ impl From<OwnedHandle> for process::Stdio {
     }
 }
 
-/// The current process's raw native command line, as UTF-16 code
-/// units without a terminating NUL: the `GetCommandLineW` string.
+/// The current process's raw command line, as UTF-16 code units
+/// without a terminating NUL: the quoted module path, followed by
+/// the native argument string.
 ///
-/// Classification: **Native**, with one **Emulated** correction:
-/// the spawn layer passes the child's stdio descriptor setup to the
-/// child's POSIX layer through tokens on the native command line,
-/// and those tokens are removed here (by the sysroot, which owns
-/// the token format), so the result is the command line the parent
-/// actually specified — the same arguments `std::env::args`
-/// reports, in native form, including any `raw_arg`/`force_quotes`
-/// quoting the parent requested. For a process not started through
-/// the spawn layer there are no tokens and the string is returned
-/// as-is.
+/// Classification: **Native**, with **Emulated** corrections,
+/// both applied by the sysroot (which owns the spawn token format
+/// and the CE command-line convention): on Windows CE the native
+/// `GetCommandLineW` string carries the arguments only — process
+/// creation takes the program name separately — so it is empty
+/// for a process started with no arguments, and the module path
+/// `std::env::args` reports as `argv[0]` is prepended here,
+/// quoted when it contains a space. The spawn layer's descriptor
+/// tokens are likewise removed from the argument string, so the
+/// result is the command line the parent actually specified —
+/// the same arguments `std::env::args` reports, in native form,
+/// including any `raw_arg`/`force_quotes` quoting the parent
+/// requested. A custom `arg0` the parent may have set is not
+/// recoverable from the native command line and is not reported;
+/// `argv[0]` is the module path, as in `std::env::args`. The
+/// result is never empty.
+///
+/// # Panics
+///
+/// Panics if the command line cannot be obtained from the system.
+/// An empty string is never returned as if it were the command
+/// line.
 #[stable(feature = "windows_process_extensions", since = "1.16.0")]
 pub fn raw_command_line() -> Vec<u16> {
     unsafe extern "C" {
-        // Provided by name by the sysroot coredll import library,
-        // like `CloseHandle`/`GetLastError`: it reports the calling
-        // process's own command line and needs no fd-table
-        // knowledge. The returned pointer is owned by the system
-        // and must not be freed.
-        fn GetCommandLineW() -> *const u16;
-        // Sysroot base contract: copies `cmdline` to `out` with the
-        // spawn layer's descriptor tokens removed, NUL-terminated,
+        // Sysroot base contract: writes this process's full
+        // command line (quoted module path plus the native
+        // arguments, descriptor tokens removed), NUL-terminated,
         // and returns the length in code units including the NUL.
         // With `out` null or `capacity` too small, writes nothing
-        // and returns the required capacity.
-        fn __wince_strip_descriptor_tokens(
-            cmdline: *const u16,
-            out: *mut u16,
-            capacity: usize,
-        ) -> usize;
+        // and returns the required capacity. Returns 0 when the
+        // command line cannot be obtained.
+        fn __wince_current_command_line(out: *mut u16, capacity: usize) -> usize;
     }
     unsafe {
-        let cmdline = GetCommandLineW();
-        if cmdline.is_null() {
-            return Vec::new();
-        }
-        let required = __wince_strip_descriptor_tokens(cmdline, crate::ptr::null_mut(), 0);
-        if required == 0 {
-            return Vec::new();
-        }
+        let required = __wince_current_command_line(crate::ptr::null_mut(), 0);
+        assert!(required > 1, "could not obtain the process command line");
         let mut buf = vec![0u16; required];
-        let written = __wince_strip_descriptor_tokens(cmdline, buf.as_mut_ptr(), buf.len());
-        // `written` includes the terminating NUL; a second call
-        // cannot require more than the first reported for the same
-        // immutable command line, but do not trust it blindly.
-        buf.truncate(written.min(buf.len()).saturating_sub(1));
+        let written = __wince_current_command_line(buf.as_mut_ptr(), buf.len());
+        // `written` includes the terminating NUL and cannot differ
+        // from the first call for the same immutable command line;
+        // anything else means the value could not be obtained, and
+        // an empty or truncated string must not pass as it.
+        assert!(
+            written == required && buf[required - 1] == 0,
+            "could not obtain the process command line"
+        );
+        buf.truncate(required - 1);
         buf
     }
 }
@@ -412,9 +416,10 @@ pub fn raw_command_line() -> Vec<u16> {
 /// The current process's raw native command line as an `OsString`.
 /// See [`raw_command_line`] for what is and is not included.
 ///
-/// Classification: **Native** with the same token removal;
+/// Classification: **Native** with the same corrections;
 /// unpaired surrogates become U+FFFD, as in
-/// `OsStringExt::from_wide`.
+/// `OsStringExt::from_wide`. Panics under the same condition as
+/// [`raw_command_line`].
 #[stable(feature = "windows_process_extensions", since = "1.16.0")]
 pub fn command_line() -> OsString {
     OsString::from_wide(&raw_command_line())
