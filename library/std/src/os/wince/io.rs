@@ -256,9 +256,10 @@ impl BorrowedHandle<'_> {
     /// Duplicates the borrowed handle into a new owned handle
     /// referring to the same kernel object.
     ///
-    /// Classification: **Native** (handle duplication in the sysroot
-    /// base layer). Closing the duplicate does not close the
-    /// original, and vice versa. A null borrowed handle is an
+    /// Classification: **Partial** (handle duplication in the
+    /// sysroot base layer; see [`OwnedHandle::try_clone`]). Closing
+    /// the duplicate does not close the original, and vice versa.
+    /// A null borrowed handle is an
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) error, not a
     /// duplicated null.
     #[stable(feature = "io_safety", since = "1.63.0")]
@@ -313,9 +314,21 @@ impl OwnedHandle {
     /// Duplicates this handle into a new owned handle referring to
     /// the same kernel object, with the same access rights.
     ///
-    /// Classification: **Native** (handle duplication in the sysroot
-    /// base layer), mirroring `std::os::windows::io::OwnedHandle::try_clone`.
-    /// Closing either handle does not close the other. A null or
+    /// Classification: **Partial**, mirroring
+    /// `std::os::windows::io::OwnedHandle::try_clone` in shape.
+    /// `DuplicateHandle` with the desktop current-process
+    /// pseudo-handle fails on this device and there is no
+    /// `GetCurrentProcess` import, so a file handle known to the
+    /// sysroot fd layer is duplicated by reopening the same path
+    /// with the same access at the same starting position: a real,
+    /// independently closable handle to the same file, but a
+    /// second open description whose position then moves
+    /// independently (desktop duplication shares one position),
+    /// and a file deleted since the original open cannot be
+    /// cloned. Foreign handles (mutex/event/thread/process) use
+    /// native duplication when the device provides it and
+    /// otherwise fail rather than inventing a handle. Closing
+    /// either handle does not close the other. A null or
     /// `INVALID_HANDLE_VALUE` owned handle is an
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) error, not a
     /// duplicated invalid value.
