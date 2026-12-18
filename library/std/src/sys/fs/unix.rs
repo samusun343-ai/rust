@@ -583,6 +583,7 @@ cfg_has_statx! {{
     }
 } else {
     impl FileAttr {
+        #[cfg_attr(target_os = "wince", allow(dead_code))]
         fn from_stat64(stat: stat64) -> Self {
             Self {
                 stat,
