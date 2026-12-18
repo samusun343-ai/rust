@@ -67,7 +67,7 @@ new file mode 100644
 index 0000000..cec415c
 --- /dev/null
 +++ b/src/unix/wince/mod.rs
-@@ -0,0 +1,985 @@
+@@ -0,0 +1,1023 @@
 +//! Definitions for Windows CE (`target_os = "wince"`) with the LLVM WinCE
 +//! toolchain sysroot (LLVM libc + POSIX/pthread/socket layer over coredll/ws2).
 +//!
@@ -754,6 +754,44 @@ index 0000000..cec415c
 +pub const PTHREAD_ONCE_INIT: pthread_once_t = 0;
 +pub const SCM_RIGHTS: c_int = 1;
 +pub const SCM_CREDENTIALS: c_int = 2;
++
++// CMSG_* helpers matching the sysroot alignment
++// (CMSG_ALIGN = align to sizeof(size_t) = 4 on this target).
++pub const fn CMSG_ALIGN(len: size_t) -> size_t {
++    (len + size_of::<size_t>() - 1) & !(size_of::<size_t>() - 1)
++}
++pub const fn CMSG_LEN(len: c_uint) -> c_uint {
++    (CMSG_ALIGN(size_of::<cmsghdr>()) + len as size_t) as c_uint
++}
++pub const fn CMSG_SPACE(len: c_uint) -> c_uint {
++    (CMSG_ALIGN(size_of::<cmsghdr>()) + CMSG_ALIGN(len as size_t)) as c_uint
++}
++pub unsafe fn CMSG_DATA(cmsg: *const cmsghdr) -> *mut c_uchar {
++    unsafe { (cmsg as *mut c_uchar).add(CMSG_ALIGN(size_of::<cmsghdr>())) }
++}
++pub unsafe fn CMSG_FIRSTHDR(msg: *const msghdr) -> *mut cmsghdr {
++    unsafe {
++        if (*msg).msg_controllen >= size_of::<cmsghdr>() {
++            (*msg).msg_control as *mut cmsghdr
++        } else {
++            core::ptr::null_mut()
++        }
++    }
++}
++pub unsafe fn CMSG_NXTHDR(msg: *const msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
++    unsafe {
++        if (*cmsg).cmsg_len < size_of::<cmsghdr>() {
++            return core::ptr::null_mut();
++        }
++        let next = (cmsg as *const c_uchar).add(CMSG_ALIGN((*cmsg).cmsg_len));
++        let end = ((*msg).msg_control as *const c_uchar).add((*msg).msg_controllen);
++        if next.add(size_of::<cmsghdr>()) > end {
++            core::ptr::null_mut()
++        } else {
++            next as *mut cmsghdr
++        }
++    }
++}
 +pub const MSG_CMSG_CLOEXEC: c_int = 0x40000000;
 +pub const AF_PACKET: c_int = 17;
 +pub const AF_NETLINK: c_int = 16;

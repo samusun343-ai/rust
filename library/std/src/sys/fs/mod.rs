@@ -17,6 +17,8 @@ cfg_select! {
         pub(crate) use unix::debug_assert_fd_is_open;
         #[cfg(not(target_os = "wasi"))]
         pub use unix::{chown, fchown, lchown, mkfifo};
+        #[cfg(target_os = "wince")]
+        pub use unix::symlink_wince;
 
         use crate::sys::helpers::run_path_with_cstr as with_native_path;
     }

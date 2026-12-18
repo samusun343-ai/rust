@@ -81,12 +81,9 @@ impl_socket_for_net_type! {
 // back on failure instead of panicking like the `From` impls in
 // `super::io`.
 
-use super::io::{
-    OwnedHandle, OwnedSocket, try_adopt_handle, try_adopt_socket, try_detach_handle,
-    try_detach_socket,
-};
+use super::io::{OwnedHandle, try_adopt_handle, try_adopt_socket, try_detach_handle, try_detach_socket};
 use crate::io;
-use crate::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use crate::os::fd::OwnedFd;
 
 /// Turns a native handle into a descriptor that can be sent as
 /// ancillary data. On failure the handle is returned back with the
