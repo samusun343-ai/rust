@@ -29,7 +29,7 @@ new file mode 100644
 index 0000000..a75edc3
 --- /dev/null
 +++ b/src/new/wince/mod.rs
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,5 @@
 +//! Windows CE with the LLVM WinCE toolchain sysroot (LLVM libc + POSIX
 +//! layer). Definitions live in `crate::unix::wince`; this module only
 +//! supplies the `unistd.h` surface the new module tree expects.
@@ -67,7 +67,7 @@ new file mode 100644
 index 0000000..cec415c
 --- /dev/null
 +++ b/src/unix/wince/mod.rs
-@@ -0,0 +1,1023 @@
+@@ -0,0 +1,1025 @@
 +//! Definitions for Windows CE (`target_os = "wince"`) with the LLVM WinCE
 +//! toolchain sysroot (LLVM libc + POSIX/pthread/socket layer over coredll/ws2).
 +//!
